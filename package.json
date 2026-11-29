@@ -1,0 +1,9 @@
+{
+  "name": "stream-db",
+  "version": "0.1.0",
+  "description": "Local-first, read-heavy SQLite in the browser backed by wasm-block-streamer.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {},
+  "devDependencies": {}
+}

@@ -1,0 +1,32 @@
+# Internal planning & scratch
+PLAN.md
+internals/
+.internal/
+
+# Build outputs
+build/
+bin/
+dist/
+*.o
+*.a
+*.so
+*.wasm
+*.js.mem
+
+# Node & dependencies
+node_modules/
+
+# Database & streaming artifacts
+data/
+transitions/
+*.bin
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.tmp_*
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
