@@ -4,6 +4,11 @@
   "description": "Local-first, read-heavy SQLite in the browser backed by wasm-block-streamer.",
   "license": "MIT",
   "type": "module",
-  "scripts": {},
-  "devDependencies": {}
+  "scripts": {
+    "test:unit": "node --test web/*.test.mjs",
+    "test:e2e": "node web/e2e.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
 }

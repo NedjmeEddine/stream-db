@@ -1,5 +1,4 @@
 # Internal planning & scratch
-PLAN.md
 internals/
 .internal/
 
@@ -25,6 +24,15 @@ transitions/
 *.sqlite3
 *.log
 .tmp_*
+
+# Fetched SQLite amalgamation (pinned via scripts/fetch_sqlite.sh; VERSION.txt is tracked)
+externals/sqlite/*.c
+externals/sqlite/*.h
+externals/sqlite/*.zip
+
+# Generated Emscripten wrappers
+web/streamdb.js
+web/streamdb.worker.js
 
 # IDE & OS
 .DS_Store
