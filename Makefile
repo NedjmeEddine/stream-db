@@ -6,6 +6,9 @@ VFS_DIR = externals/vfs-streamer/client/vfs
 
 all: server
 
+fetch-sqlite:
+	./scripts/fetch_sqlite.sh
+
 server:
 	mkdir -p bin
 	cd externals/vfs-streamer && go build -o ../../bin/markov-pack ./cmd/markov-pack
@@ -14,4 +17,4 @@ server:
 clean:
 	rm -rf $(BUILD_DIR) bin
 
-.PHONY: all server clean
+.PHONY: all fetch-sqlite server clean
