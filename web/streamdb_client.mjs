@@ -39,7 +39,6 @@ export class StreamDB {
         totalDbBytes,
         archiveByteSize,
         onBuildRotated,
-        maxResultBytes,
         closeTimeoutMs,
     }) {
         this._dbId = dbId;
@@ -48,7 +47,6 @@ export class StreamDB {
         this._totalDbBytes = totalDbBytes;
         this._archiveByteSize = archiveByteSize;
         this._onBuildRotated = typeof onBuildRotated === 'function' ? onBuildRotated : null;
-        this._maxResultBytes = maxResultBytes;
         this._closeTimeoutMs = closeTimeoutMs;
 
         this._nextId = 1;
@@ -192,7 +190,6 @@ export class StreamDB {
                 totalDbBytes: openRes.totalDbBytes || status.archiveByteSize || 0,
                 archiveByteSize: status.archiveByteSize || 0,
                 onBuildRotated: options.onBuildRotated,
-                maxResultBytes,
                 closeTimeoutMs,
             });
         } catch (err) {
@@ -266,7 +263,6 @@ export class StreamDB {
                 id,
                 sql: next.sql,
                 paramsBytes: next.paramsBytes,
-                maxResultBytes: this._maxResultBytes,
             },
             transfer,
         );

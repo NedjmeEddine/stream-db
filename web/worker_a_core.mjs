@@ -317,7 +317,6 @@ export class WorkerACore {
                 new Uint8Array(this.wasmMemory.buffer, paramsPtr, paramsLen).set(paramsBytes);
             }
 
-            const maxResultBytes = msg.maxResultBytes !== undefined ? Number(msg.maxResultBytes) : this.maxResultBytes;
             const outDvBefore = new DataView(this.wasmMemory.buffer, this.outPtr, 8);
             outDvBefore.setUint32(0, 0, true);
             outDvBefore.setUint32(4, 0, true);
@@ -327,7 +326,7 @@ export class WorkerACore {
                 sqlPtr,
                 paramsPtr,
                 paramsLen,
-                maxResultBytes,
+                this.maxResultBytes,
                 this.outPtr,
                 this.outPtr + 4,
             );
