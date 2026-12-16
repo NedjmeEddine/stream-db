@@ -1,5 +1,6 @@
 CC ?= gcc
 EMCC ?= $(shell which emcc 2>/dev/null || echo $(HOME)/.local/share/emsdk/upstream/emscripten/emcc)
+PAGE_SIZE ?= 8192
 
 BUILD_DIR = build
 VFS_DIR = externals/vfs-streamer/client/vfs
@@ -57,10 +58,19 @@ wasm: web/streamdb.js
 
 server:
 	mkdir -p bin
-	cd externals/vfs-streamer && go build -o ../../bin/markov-pack ./cmd/markov-pack
-	go build -o bin/streamdb-server ./cmd/streamdb-server
+	cd externals/vfs-streamer && go build -buildvcs=false -o ../../bin/markov-pack ./cmd/markov-pack
+	go build -buildvcs=false -o bin/streamdb-server ./cmd/streamdb-server
+
+sample-db: server
+	rm -rf data/db/demo data/db/secondary
+	mkdir -p data/raw/demo data/raw/secondary data/db/demo data/db/secondary
+	python3 scripts/gen_sample_db.py --profile demo --page-size $(PAGE_SIZE) --out data/raw/demo/db.sqlite
+	python3 scripts/gen_sample_db.py --profile secondary --page-size $(PAGE_SIZE) --out data/raw/secondary/db.sqlite
+	./bin/markov-pack -in-dir data/raw/demo -out-dir data/db/demo -block-shift 16
+	./bin/markov-pack -in-dir data/raw/secondary -out-dir data/db/secondary -block-shift 16
+	printf '%s\n' '{"databases":[{"id":"demo","name":"Demo (~15 MB)","dbPath":"db.sqlite","manifestUrl":"/db/demo/manifest.bin"},{"id":"secondary","name":"Secondary (Small)","dbPath":"db.sqlite","manifestUrl":"/db/secondary/manifest.bin"}]}' > data/catalog.json
 
 clean:
 	rm -rf $(BUILD_DIR) bin web/streamdb.js web/streamdb.wasm web/streamdb.worker.js
 
-.PHONY: all fetch-sqlite test wasm server clean
+.PHONY: all fetch-sqlite test wasm server sample-db clean
