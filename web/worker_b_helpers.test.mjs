@@ -103,7 +103,10 @@ test('createStreamDbFetch handles telemetry rewrite, 404/405 -> 507 suppression,
         stats,
     });
 
-    const r404 = await fetchFn('/telemetry/transitions?build=abcd', { method: 'POST' });
+    const p404 = fetchFn('/telemetry/transitions?build=abcd', { method: 'POST', keepalive: true });
+    // Telemetry fetch must fire synchronously (before microtask yield) for pagehide keepalive
+    assert.equal(seenUrls.length, 1);
+    const r404 = await p404;
     assert.equal(seenUrls[0], '/db/demo/telemetry/transitions?build=abcd');
     assert.equal(r404.status, 507);
     assert.equal(stats.telemetryDisabled, true);

@@ -48,7 +48,12 @@ export function createStreamDbFetch({ fetchImpl = fetch, baseUrl, telemetryUrl, 
                 stats.telemetryDisabled = true;
                 return { status: 507, ok: false };
             }
-            const reqPromise = Promise.resolve().then(() => fetchImpl(rewritten.url, reqOpts));
+            let reqPromise;
+            try {
+                reqPromise = Promise.resolve(fetchImpl(rewritten.url, reqOpts));
+            } catch (err) {
+                reqPromise = Promise.reject(err);
+            }
             stats.lastTelemPromise = reqPromise.catch(() => {});
             const resp = await reqPromise;
             if (resp.status === 404 || resp.status === 405) {
