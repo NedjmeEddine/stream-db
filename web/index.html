@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>stream-db SQL Playground</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --err: #f87171;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    h1 { margin: 0; font-size: 16px; color: var(--accent); }
+    select, button, textarea {
+      font: inherit;
+      color: var(--text);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+    }
+    button { cursor: pointer; }
+    button.primary { background: #0284c7; border-color: #0369a1; font-weight: 600; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    textarea { width: 100%; min-height: 92px; resize: vertical; margin-bottom: 8px; }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .muted { color: var(--muted); }
+    .banner {
+      display: none;
+      padding: 10px 12px;
+      border-radius: 6px;
+      margin-bottom: 12px;
+      border: 1px solid var(--warn);
+      background: rgba(251, 191, 36, 0.12);
+      color: var(--warn);
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .banner.visible { display: flex; }
+    #error-box {
+      display: none;
+      color: var(--err);
+      border: 1px solid var(--err);
+      background: rgba(248, 113, 113, 0.1);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 12px;
+      white-space: pre-wrap;
+    }
+    #error-box.visible { display: block; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td {
+      border-bottom: 1px solid var(--border);
+      padding: 6px 8px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: var(--accent); position: sticky; top: 0; background: var(--panel); }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+    }
+    .metric-val { color: var(--ok); font-weight: 600; }
+    #hud-canvas { display: block; width: 100%; background: #0b1120; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>stream-db</h1>
+    <label>
+      Database:
+      <select id="db-select"></select>
+    </label>
+    <span id="db-status" class="muted">Initializing...</span>
+  </header>
+
+  <div id="rotation-banner" class="banner" role="alert">
+    <span id="rotation-text">Database build rotated on origin. Reopen to load the latest snapshot.</span>
+    <button id="reload-btn" type="button">Reload Database</button>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="card">
+        <div id="preset-bar" class="presets"></div>
+        <textarea id="sql-input" spellcheck="false" placeholder="Enter a single SQLite SELECT query..."></textarea>
+        <div class="row">
+          <button id="run-btn" class="primary" type="button" disabled>Run Query (Ctrl+Enter)</button>
+          <span id="query-meta" class="muted"></span>
+        </div>
+      </div>
+
+      <div id="error-box" role="status"></div>
+
+      <div class="card">
+        <div class="table-wrap" id="results">
+          <span class="muted">Run a query to inspect results.</span>
+        </div>
+      </div>
+    </div>
+
+    <aside class="card">
+      <div class="metrics-grid" id="stats-summary">
+        <div>Transferred: <span class="metric-val" id="m-transfer">-</span></div>
+        <div>206 Packs: <span class="metric-val" id="m-packs">-</span></div>
+        <div>OPFS Mode: <span class="metric-val" id="m-opfs">-</span></div>
+        <div>OPFS Hits: <span class="metric-val" id="m-l2">-</span></div>
+        <div>L1 Hit/Miss: <span class="metric-val" id="m-l1">-</span></div>
+        <div>Pool / Blocks: <span class="metric-val" id="m-pool">-</span></div>
+      </div>
+      <canvas id="hud-canvas" width="336" height="360"></canvas>
+    </aside>
+  </div>
+
+  <script type="module">
+    import { StreamDB } from './streamdb_client.mjs';
+    import { createHudOverlay } from './hud_overlay.mjs';
+
+    const PRESETS = {
+      demo: [
+        { label: 'Point Lookup', sql: 'SELECT id, sku, category, price_cents, description FROM products WHERE id = 4242;' },
+        {
+          label: 'Range + JOIN',
+          sql: "SELECT p.sku, COUNT(e.id) AS ev_cnt FROM products p JOIN events e ON e.product_id = p.id WHERE p.category = 'optics' AND p.price_cents BETWEEN 1000 AND 5000 GROUP BY p.id ORDER BY p.id LIMIT 10;",
+        },
+        { label: 'FTS5 MATCH', sql: "SELECT product_id, title, body FROM docs_fts WHERE docs_fts MATCH 'quantum' ORDER BY product_id LIMIT 10;" },
+        { label: 'BLOB 0x00..0xFF', sql: "SELECT id, name, length(data) AS byte_len, data FROM binary_assets WHERE name = 'byte_ramp_256';" },
+      ],
+      secondary: [
+        { label: 'Secondary Notes', sql: 'SELECT id, tag, body FROM notes ORDER BY id LIMIT 10;' },
+      ],
+    };
+
+    const dbSelect = document.getElementById('db-select');
+    const dbStatus = document.getElementById('db-status');
+    const presetBar = document.getElementById('preset-bar');
+    const sqlInput = document.getElementById('sql-input');
+    const runBtn = document.getElementById('run-btn');
+    const queryMeta = document.getElementById('query-meta');
+    const errorBox = document.getElementById('error-box');
+    const resultsEl = document.getElementById('results');
+    const rotationBanner = document.getElementById('rotation-banner');
+    const reloadBtn = document.getElementById('reload-btn');
+    const hudCanvas = document.getElementById('hud-canvas');
+    const hud = createHudOverlay(hudCanvas);
+
+    let currentDb = null;
+    let catalogEntries = [];
+    let opEpoch = 0;
+
+    function showError(msg) {
+      if (!msg) {
+        errorBox.textContent = '';
+        errorBox.classList.remove('visible');
+        return;
+      }
+      errorBox.textContent = msg;
+      errorBox.classList.add('visible');
+    }
+
+    function formatCell(val) {
+      if (val === null || val === undefined) return 'NULL';
+      if (typeof val === 'bigint') return `${val.toString()}n`;
+      if (val instanceof Uint8Array) {
+        const preview = Array.from(val.subarray(0, 16), (b) => b.toString(16).padStart(2, '0')).join(' ');
+        return `BLOB(${val.byteLength}B): ${preview}${val.byteLength > 16 ? ' ...' : ''}`;
+      }
+      return String(val);
+    }
+
+    function renderResults(res) {
+      resultsEl.replaceChildren();
+      if (!res.columns || res.columns.length === 0) {
+        const span = document.createElement('span');
+        span.className = 'muted';
+        span.textContent = 'Query returned 0 columns.';
+        resultsEl.appendChild(span);
+        return;
+      }
+      const table = document.createElement('table');
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      for (const col of res.columns) {
+        const th = document.createElement('th');
+        th.textContent = col;
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement('tbody');
+      for (const row of res.rows) {
+        const tr = document.createElement('tr');
+        for (const cell of row) {
+          const td = document.createElement('td');
+          td.textContent = formatCell(cell);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      resultsEl.appendChild(table);
+    }
+
+    function renderStats(stats) {
+      const total = stats.totalDbBytes || 0;
+      const xfer = stats.bytesTransferred || 0;
+      const pct = total > 0 ? ((xfer / total) * 100).toFixed(2) : '0.00';
+      document.getElementById('m-transfer').textContent =
+        `${(xfer / 1024).toFixed(1)} KB / ${(total / (1024 * 1024)).toFixed(2)} MB (${pct}%)`;
+      document.getElementById('m-packs').textContent = String(stats.packRequests ?? 0);
+      document.getElementById('m-opfs').textContent = stats.opfsMode || '-';
+      document.getElementById('m-l2').textContent = String(stats.l2OpfsHits ?? 0);
+      document.getElementById('m-l1').textContent = `${stats.l1Hits ?? 0} / ${stats.l1Misses ?? 0}`;
+      document.getElementById('m-pool').textContent = `${stats.effectivePoolMB ?? 0} MB / ${stats.totalBlocks ?? 0}`;
+
+      const totalFrames = stats.totalFrames || 256;
+      const rows = Math.ceil(totalFrames / 16);
+      const cellSize = Math.floor((Math.min(360, hudCanvas.width - 20) - 24) / 16);
+      const neededH = 32 + rows * cellSize + 12 + 22 + 9 * 15 + 26;
+      if (hudCanvas.height !== neededH) {
+        hudCanvas.height = neededH;
+      }
+
+      hud.render(stats, {
+        streamedMb: xfer / (1024 * 1024),
+        gpuStatus: 'SQLite WASM',
+        vramLabel: `${stats.effectivePoolMB ?? 0} MB RAM`,
+        storageMode: stats.opfsMode || 'unknown',
+      });
+    }
+
+    function renderPresets(dbId) {
+      presetBar.replaceChildren();
+      const list = PRESETS[dbId] || [{ label: 'Schema', sql: "SELECT name, type FROM sqlite_master ORDER BY name;" }];
+      for (const item of list) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = item.label;
+        btn.addEventListener('click', () => {
+          sqlInput.value = item.sql;
+          runQuery();
+        });
+        presetBar.appendChild(btn);
+      }
+      sqlInput.value = list[0].sql;
+    }
+
+    async function refreshStats(db) {
+      if (!db || db !== currentDb) return;
+      try {
+        const stats = await db.getStats();
+        if (db === currentDb) renderStats(stats);
+      } catch {}
+    }
+
+    async function openDatabase(dbId, dbPath = 'db.sqlite') {
+      const epoch = ++opEpoch;
+      runBtn.disabled = true;
+      rotationBanner.classList.remove('visible');
+      showError('');
+      queryMeta.textContent = '';
+      dbStatus.textContent = `Opening ${dbId}...`;
+
+      if (currentDb) {
+        const prev = currentDb;
+        currentDb = null;
+        await prev.close().catch(() => {});
+      }
+      if (epoch !== opEpoch) return;
+
+      renderPresets(dbId);
+
+      try {
+        const db = await StreamDB.open({
+          dbId,
+          dbPath,
+          onBuildRotated: () => {
+            rotationBanner.classList.add('visible');
+          },
+        });
+        if (epoch !== opEpoch) {
+          await db.close().catch(() => {});
+          return;
+        }
+        currentDb = db;
+        window.__streamdb = db;
+        dbStatus.textContent = `Connected: ${dbId}`;
+        runBtn.disabled = false;
+        await refreshStats(db);
+      } catch (err) {
+        dbStatus.textContent = `Open failed`;
+        showError(`${err.code || err.name}: ${err.message}`);
+      }
+    }
+
+    async function runQuery() {
+      if (!currentDb) return;
+      showError('');
+      const sql = sqlInput.value.trim();
+      if (!sql) return;
+      const t0 = performance.now();
+      runBtn.disabled = true;
+      try {
+        const res = await currentDb.query(sql);
+        const ms = (performance.now() - t0).toFixed(1);
+        queryMeta.textContent = `${res.rowCount} row(s) in ${ms} ms`;
+        renderResults(res);
+        await refreshStats(currentDb);
+      } catch (err) {
+        queryMeta.textContent = '';
+        showError(`${err.code || err.name}: ${err.message}`);
+        await refreshStats(currentDb);
+      } finally {
+        if (currentDb) runBtn.disabled = false;
+      }
+    }
+
+    async function init() {
+      try {
+        const resp = await fetch('/catalog.json');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching /catalog.json`);
+        const catalog = await resp.json();
+        catalogEntries = Array.isArray(catalog.databases) ? catalog.databases : [];
+      } catch (err) {
+        catalogEntries = [{ id: 'demo', name: 'Demo', dbPath: 'db.sqlite' }];
+        showError(`Catalog warning: ${err.message}`);
+      }
+
+      dbSelect.replaceChildren();
+      for (const entry of catalogEntries) {
+        const opt = document.createElement('option');
+        opt.value = entry.id;
+        opt.textContent = entry.name ? `${entry.id} — ${entry.name}` : entry.id;
+        dbSelect.appendChild(opt);
+      }
+
+      const first = catalogEntries[0];
+      if (first) {
+        await openDatabase(first.id, first.dbPath || 'db.sqlite');
+      }
+    }
+
+    dbSelect.addEventListener('change', () => {
+      const entry = catalogEntries.find((d) => d.id === dbSelect.value);
+      openDatabase(dbSelect.value, entry?.dbPath || 'db.sqlite');
+    });
+    reloadBtn.addEventListener('click', () => {
+      const entry = catalogEntries.find((d) => d.id === dbSelect.value);
+      openDatabase(dbSelect.value, entry?.dbPath || 'db.sqlite');
+    });
+    runBtn.addEventListener('click', runQuery);
+    sqlInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        runQuery();
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>
