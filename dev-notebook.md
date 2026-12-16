@@ -1,3 +1,4 @@
+
 # `stream-db` Dev Notebook
 
 Living engineering log of settled decisions, `ponytail-review` / audit findings, and edge-case checklists. Skim the relevant section **before** coding a new milestone so past mistakes are avoided upfront.
@@ -28,17 +29,26 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 | **Missing test** *(`ponytail-review` #3)* | Bounded 4,096-IP eviction loop in `checkRateLimit` was never exercised by tests (~15 IPs used). | Added 4,100-IP loop in `TestCorruptTelemetryLogDoesNotBreakReadsAndRateLimiterCapsEntries` asserting `len(limiters) <= 4096`. | Any memory/size cap or eviction branch needs one test that actually crosses the cap (`limit + k`). |
 | **Dead code** *(`ponytail-review` #4)* | `Server.webDir` was assigned in `newServer` and never read (`webHandler` was used instead). | Deleted unused `webDir` field. | Check that every struct field and config option is read before committing. |
 
+### Milestone 2 — Custom SQLite VFS (`src/sqlite_vfs/`, `242e5d4` → review fixes)
+
+| Category | What went wrong | Fix applied | Reusable rule for future work |
+|---|---|---|---|
+| **Submodule traps** *(Architect check)* | `VfsClientContext` is an anonymous `typedef struct` (cannot be forward-declared); straddling-block Build Rotation returns `+bytes` (`< amt`) instead of `-2`; `vfs_fs_open` rejects leading `'/'`. | Forward-declare only `struct VfsFs;`; add `is_rotated_fn` check on partial reads; strip single leading `'/'` in `xFullPathname`. | Read upstream headers/implementations before locking FFI signatures or error-code checks. |
+| **Epoch math bug** *(`ponytail-review` #1)* | `xCurrentTimeInt64` added `24405875000000LL` (`× 10^7` instead of `× 86,400,000` ms/day), shifting `unixepoch('now')` ~6,000 years into the past. | Corrected offset to `210866760000000LL` and added a `unixepoch('now')` assertion against `time(NULL)`. | Verify magic time/epoch constants against the callee's source (`sqlite3.c`) and test with wall-clock assertions. |
+| **Sticky latch gap** *(`ponytail-review` #2)* | `stream_xRead` checked `backend_is_rotated` but not `g_state.build_rotated`, allowing follow-up reads when `is_rotated_fn` is `NULL` after a `-2` error. | Check `g_state.build_rotated || backend_is_rotated(&g_state)` at the top of `stream_xRead` and test follow-up reads. | When latching a sticky error state, check the local latch on every entry point—never rely solely on the peer callback. |
+| **Missing cleanup test** *(`ponytail-review` #3)* | `streamdb_open` failure cleanup (`if (db) sqlite3_close(db)`) was never exercised in tests. | Added `streamdb_open(&fs, "missing.sqlite", &db)` check under ASan/TSan. | Always exercise error-cleanup paths that close/free partially initialized handles under ASan. |
+
 ---
 
 ## 3. Pre-Code Edge-Case Checklist (Upcoming Milestones)
 
 ### Milestone 2 — Custom SQLite VFS (`src/sqlite_vfs/`)
-- [ ] Keep `<stdatomic.h>`, `vfs_client.h`, and `vfs_fs.h` out of `.h` files (forward-declare `struct VfsFs;` / `struct VfsClientContext;`).
-- [ ] Set `pFile->pMethods = NULL` on **every** error return from `xOpen`; reject `-wal`, `-journal`, and write/create flags with `SQLITE_CANTOPEN`.
-- [ ] In `xRead`: distinguish true EOF (`offset + rc >= file_size` → zero-fill tail + `SQLITE_IOERR_SHORT_READ`) from mid-read partial error (`SQLITE_IOERR_READ`, **never** zero-fill).
-- [ ] Latch sticky `build_rotated = 1` on `VFS_FS_ERR_BUILD_ROTATED (-2)`; never call `vfs_fs_hint_cold` on SQLite pages.
-- [ ] Export `streamdb_vfs_client_ctx_size()` and `streamdb_vfs_fs_struct_size()` (never hardcode struct sizes in JS).
-- [ ] Verify native tests under both `-fsanitize=address,undefined` and `-fsanitize=thread` (including cold/concurrent arena miss-fill + mid-query build rotation).
+- [x] Keep `<stdatomic.h>`, `vfs_client.h`, and `vfs_fs.h` out of `.h` files (forward-declare `struct VfsFs;` only; `VfsClientContext` is an anonymous typedef in upstream `vfs_client.h`).
+- [x] Set `pFile->pMethods = NULL` on **every** error return from `xOpen`; reject `-wal`, `-journal`, and write/create flags with `SQLITE_CANTOPEN`.
+- [x] In `xRead`: distinguish true EOF (`offset + rc >= file_size` → zero-fill tail + `SQLITE_IOERR_SHORT_READ`) from mid-read partial error (`SQLITE_IOERR_READ`, **never** zero-fill).
+- [x] Latch sticky `build_rotated = 1` on `VFS_FS_ERR_BUILD_ROTATED (-2)` or `is_rotated_fn` (for straddling-block reads); never call `vfs_fs_hint_cold` on SQLite pages.
+- [x] Export `streamdb_vfs_client_ctx_size()` and `streamdb_vfs_fs_struct_size()` (never hardcode struct sizes in JS).
+- [x] Verify native tests under both `-fsanitize=address,undefined` and `-fsanitize=thread` (including cold/concurrent arena miss-fill + mid-query build rotation).
 
 ### Milestone 3 — Binary Query & Bind Boundary (`stream_vfs.c`, `web/query_codec.mjs`)
 - [ ] Reject multi-statement SQL explicitly (check `pzTail` after `sqlite3_prepare_v2`).

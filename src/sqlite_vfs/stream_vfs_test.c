@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "sqlite3.h"
 #include "stream_vfs.h"
@@ -283,16 +284,29 @@ static void test_xread_eof_midread_and_build_rotation(void) {
     assert(buf[5] == 0xDD);
     assert(streamdb_is_build_rotated() == 1);
 
-    /* 4. Direct VFS_FS_ERR_BUILD_ROTATED (-2) latches sticky */
+    /* 4. Direct VFS_FS_ERR_BUILD_ROTATED (-2) latches sticky even without is_rotated_fn */
     store.rotate_on_pread = 0;
     store.rotated = 0;
     store.force_short_rc = -1;
     store.force_err = MOCK_ERR_BUILD_ROTATED;
-    bind_mock(&store);
+    StreamVfsBackend no_hook = {
+        .ctx = &store,
+        .stat_fn = mock_stat,
+        .open_fn = mock_open,
+        .pread_fn = mock_pread,
+        .close_fn = mock_close,
+        .is_rotated_fn = NULL,
+    };
+    assert(streamdb_vfs_set_backend(&no_hook) == SQLITE_OK);
     assert(streamdb_is_build_rotated() == 0);
     rc = f->pMethods->xRead(f, buf, 8, 0);
     assert(rc == SQLITE_IOERR_READ);
     assert(streamdb_is_build_rotated() == 1);
+
+    /* Follow-up read must fail fast via sticky build_rotated even if backend recovers */
+    store.force_err = 0;
+    rc = f->pMethods->xRead(f, buf, 8, 0);
+    assert(rc == SQLITE_IOERR_READ);
 
     assert(f->pMethods->xClose(f) == SQLITE_OK);
     free(f);
@@ -349,6 +363,16 @@ static void test_real_sqlite_queries_and_fts5_zero_temp_opens(void) {
     assert(strcmp((const char*)sqlite3_column_text(stmt, 0), "streaming sqlite") == 0);
     assert(sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
+
+    /* unixepoch('now') via xCurrentTimeInt64 must match wall-clock time within +/- 5s */
+    time_t now_before = time(NULL);
+    assert(sqlite3_prepare_v2(db, "SELECT unixepoch('now');", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    sqlite3_int64 sql_now = sqlite3_column_int64(stmt, 0);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    time_t now_after = time(NULL);
+    assert(sql_now >= (sqlite3_int64)now_before - 5 && sql_now <= (sqlite3_int64)now_after + 5);
 
     /* Only the single main DB file was ever opened (0 temp files) */
     assert(store.open_calls == 1);
@@ -569,6 +593,7 @@ static void test_vfsi_arena_pthread_miss_fill_and_build_rotation(void) {
     assert(vfs_fs_mount(&fs, &ctx, toc_buf, 4096, VFS_FS_MOUNT_TELEM_HYBRID, NULL) == VFS_FS_OK);
 
     sqlite3* db = NULL;
+    assert(streamdb_open(&fs, "missing.sqlite", &db) != SQLITE_OK && db == NULL);
     assert(streamdb_open(&fs, "db.sqlite", &db) == SQLITE_OK && db != NULL);
     assert(streamdb_is_build_rotated() == 0);
 

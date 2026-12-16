@@ -80,7 +80,7 @@ static int stream_xRead(sqlite3_file* pFile, void* zBuf, int iAmt, sqlite3_int64
         return SQLITE_IOERR_READ;
     }
 
-    if (backend_is_rotated(&g_state)) {
+    if (g_state.build_rotated || backend_is_rotated(&g_state)) {
         g_state.build_rotated = 1;
         return SQLITE_IOERR_READ;
     }
@@ -106,7 +106,7 @@ static int stream_xRead(sqlite3_file* pFile, void* zBuf, int iAmt, sqlite3_int64
     }
 
     /* Partial read: check straddling-block Build Rotation before EOF */
-    if (backend_is_rotated(&g_state)) {
+    if (g_state.build_rotated || backend_is_rotated(&g_state)) {
         g_state.build_rotated = 1;
         return SQLITE_IOERR_READ;
     }
@@ -320,7 +320,7 @@ static int stream_xCurrentTimeInt64(sqlite3_vfs* pVfs, sqlite3_int64* piNow) {
     if (!piNow) return SQLITE_ERROR;
     struct timespec ts = {0, 0};
     clock_gettime(CLOCK_REALTIME, &ts);
-    *piNow = 24405875000000LL + (sqlite3_int64)ts.tv_sec * 1000LL + (sqlite3_int64)(ts.tv_nsec / 1000000L);
+    *piNow = 210866760000000LL + (sqlite3_int64)ts.tv_sec * 1000LL + (sqlite3_int64)(ts.tv_nsec / 1000000L);
     return SQLITE_OK;
 }
 
