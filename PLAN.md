@@ -10,7 +10,10 @@
 We compile the pinned **SQLite 3.55.0 amalgamation (`sqlite3.c`, >8.4 MB of C)** directly alongside `vfs_client.c`, `vfs_hal.c`, `vfs_policy.c`, `vfs_fs.c`, and `src/sqlite_vfs/stream_vfs.c` into a **single Emscripten WASM module** (`web/streamdb.js` + `web/streamdb.wasm`) hosted in Worker A:
 
 - **Zero IPC hops on page reads:** Every SQLite `xRead(file, buf, amt, offset)` calls `vfs_fs_pread()` directly inside C/WASM. L1 SAB cache hits never cross into JS.
-- **Canonical v1 packaging route (VFSI TOC only):** v1 standardizes on `markov-pack -in-dir <dir> -block-shift 16` + `vfs_fs_pread()`. `vfs_fs_mount` requires the `VFSI` magic header, and `vfs_read_sync_ex` does not slice to `64 MiB`; raw-archive fallback is dropped in v1.
+- **Static-CDN-first deployment:** `stream-db` is a reusable browser SDK where `cmd/streamdb-server` is an optional reference/dev server. **Packs** live flat alongside `manifest.bin` (`<baseUrl>/manifest.bin` and `<baseUrl>/pak_<etag>_<idx>.bin`) so `markov-pack` output uploads verbatim to S3/R2/GitHub Pages. Non-2xx telemetry responses (`404`/`405`/`413`/`507`) silently disable telemetry without failing queries.
+- **Canonical v1 packaging route (VFSI TOC only):** v1 standardizes on `markov-pack -in-dir <dir> -block-shift 16` + `vfs_fs_pread()`, with `db.sqlite` as the canonical filename inside each **Archive** (overridable via `dbPath`). `vfs_fs_mount` requires the `VFSI` magic header, and `vfs_read_sync_ex` does not slice to `64 MiB`; raw-archive fallback is dropped in v1.
+- **Lifecycle & multi-tab concurrency:** Each `StreamDB.open()` spawns a dedicated Worker A + Worker B pair (no hot-swapping arenas; switch **Databases** via `await dbA.close()` → `StreamDB.open(...)`). On multi-tab OPFS lock contention (`NoModificationAllowedError`), Worker B degrades to **Stream-Only Mode** (`opfsMode: 'stream-only'`) instead of failing to open.
+- **Docs & vocabulary:** Canonical domain terms live in `GLOSSARY.md`; hard-to-reverse decisions live in `docs/adr/0001–0004`.
 - **Compile flags:** `-O2 -pthread -DSQLITE_THREADSAFE=0 -DSQLITE_OS_OTHER=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_MAX_MMAP_SIZE=0 -DSQLITE_ENABLE_FTS5 -DSQLITE_OMIT_LOAD_EXTENSION=1`.
   - `SQLITE_THREADSAFE=0` requires **strict single-thread confinement in Worker A**: no second pthread may ever call SQLite.
   - `SQLITE_TEMP_STORE=3` keeps temp tables/sorts in RAM so `ORDER BY`, `GROUP BY`, and `FTS5` never attempt to open temp files on the read-only VFS.
@@ -25,7 +28,7 @@ flowchart LR
     SAB[("SharedArrayBuffer<br/>L1 RAM Page Pool + Control")]
     WB["Worker B<br/>(worker_b.js + worker_b_core.mjs<br/>URL-rewriting & byte-counting fetchFn)"]
     OPFS[("Browser OPFS<br/>cache_${dbId}.opfs")]
-    SRV["Go HTTP 206 Server / CDN<br/>/db/{dbId}/manifest.bin + packs/"]
+    SRV["Go HTTP 206 Server / Static CDN<br/>&lt;baseUrl&gt;/manifest.bin + pak_*.bin"]
 
     UI -- "postMessage (OPEN_DB / QUERY / CLOSE_DB)" --> WA
     WA <-- "In-process C calls<br/>Atomics.wait / notify" --> SAB
@@ -53,10 +56,13 @@ flowchart LR
 - **`xFileControl`:** Return `SQLITE_NOTFOUND` for unrecognized opcodes; `0` for `SQLITE_FCNTL_MMAP_SIZE`.
 - **`xLock` / `xUnlock` / `xCheckReservedLock`:** Read-only no-ops returning `SQLITE_OK` / `0`.
 
-### B. Binary Query Wire Format (`STREAMDB_RES_V1`, little-endian)
+### B. Binary Query & Bind Wire Format (`STREAMDB_RES_V1`, little-endian)
 Replaces JSON serialization so `SQLITE_BLOB` (`0x00..0xFF`) and 64-bit integers round-trip losslessly without per-cell WASM crossings:
+- **Query semantics:** Single-statement `db.query(sql, params?)` with positional `?` bindings (`null | number | bigint | string | Uint8Array` encoded with the same 5 binary type tags; named `:name` deferred to v2). Reject multi-statement SQL. Client FIFO-queues overlapping `db.query()` calls automatically.
+- **Memory & error guardrails:** No artificial default result cap (`maxResultBytes = 0` unlimited by default, configurable on `StreamDB.open()`). C checks every `malloc`/`realloc` for `NULL`, frees partial buffers, and returns `SQLITE_NOMEM` cleanly so the **Database** stays alive. `STREAMDB_RES_V1` is self-contained per batch so v2 can add chunked `db.queryStream()` without changing the wire format.
+- **Build Rotation vs. transient I/O errors:** **Build Rotation** fails fast with a typed `BuildRotatedError` (`code: 'BUILD_ROTATED'`) and fires optional `onBuildRotated` (no silent auto-reopen). Transient network errors (`-3`/`-7`) fail only the active query without poisoning later queries.
 - **C API:**
-  - `int streamdb_query_bin(sqlite3* db, const char* sql, uint8_t** out_buf, size_t* out_len)`
+  - `int streamdb_query_bin(sqlite3* db, const char* sql, const uint8_t* params_buf, size_t params_len, size_t max_result_bytes, uint8_t** out_buf, size_t* out_len)`
   - `void streamdb_free(void* ptr)`
   - `const char* streamdb_last_error(sqlite3* db)` / `int streamdb_last_errcode(sqlite3* db)`
   - `int streamdb_is_build_rotated(void)`
@@ -67,17 +73,21 @@ Replaces JSON serialization so `SQLITE_BLOB` (`0x00..0xFF`) and 64-bit integers 
     - `u8 tag`: `0 = NULL`, `1 = INT64 (i64)`, `2 = FLOAT64 (f64)`, `3 = TEXT (u32 len + utf8)`, `4 = BLOB (u32 len + raw bytes)`
 - **Worker A decoding (`web/query_codec.mjs`):** Decodes into `{ columns, rows, rowCount }`, copying BLOBs into standalone `Uint8Array`s (collected into `postMessage` transfer lists) and converting `i64` outside `Number.isSafeInteger` to `BigInt`, then frees the C buffer in a `finally` block.
 
-### C. Multi-DB Server & Worker B Contract
+### C. Multi-DB Server, Worker B & Main-Thread SDK Contract
 - **`cmd/streamdb-server/main.go`:** Self-contained stdlib Go (zero third-party deps; Go forbids importing submodule `internal/*`).
   - Static `web/`: `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, proper `.mjs`/`.wasm` MIME types.
-  - `GET /catalog.json`: catalog JSON with CORS/CORP headers.
+  - `GET /catalog.json`: **Catalog** JSON with CORS/CORP headers.
   - `GET /db/{dbId}/manifest.bin`: `Cache-Control: no-cache`, `ETag`, `404` for unknown `dbId`.
-  - `GET /db/{dbId}/packs/pak_<etag>_<idx>.bin`: strict HTTP 206 via `io.NewSectionReader` (`pread`), `r.Header.Del("If-Range")`, `416` on invalid range, path traversal rejection.
+  - `GET /db/{dbId}/pak_<etag>_<idx>.bin`: flat alongside `manifest.bin` in `data/db/{dbId}/`, strict HTTP 206 via `io.NewSectionReader` (`pread`), `r.Header.Del("If-Range")`, `416` on invalid range, path traversal rejection.
   - `POST /db/{dbId}/telemetry/transitions?build=<etag>`: validates header/record alignment, enforces 64 MB cap (`507`) & per-IP rate limit, no per-request `fsync`.
 - **`web/worker_b.js`:** Reuses symlinked `worker_b_core.mjs`, `vfs_offsets.js`, and `doorbell_worker.js` unmodified:
-  - Opens per-`dbId` OPFS handle `cache_${dbId}.opfs` (never shared `cache.opfs`).
-  - Injects `fetchFn` rewriting `/packs/...` → `/db/${dbId}/packs/...` and `/telemetry/...` → `/db/${dbId}/telemetry/...` while accumulating `bytesTransferred` and `packRequests` for HUD/E2E.
-  - Handles clean `CLOSE` / `FLUSH_TELEMETRY` → `TELEM_FLUSHED` teardown.
+  - Opens per-`dbId` OPFS handle `cache_${dbId}.opfs` (falling back to **Stream-Only Mode** on `NoModificationAllowedError`).
+  - Injects `fetchFn` stripping `/packs/` to rewrite `/packs/pak_...` → `${baseUrl}/pak_...` and rewriting `/telemetry/transitions...` → `${telemetryUrl}` (mapping `404`/`405` to `507` so `WorkerBCore` stops retrying on static CDNs), while accumulating `bytesTransferred` and `packRequests` for HUD/E2E.
+  - Handles clean `CLOSE` / `FLUSH_TELEMETRY` → `TELEM_FLUSHED` + OPFS handle close.
+- **`web/worker_a.js` & `web/streamdb_client.mjs`:**
+  - `StreamDB.open({ dbId, baseUrl?, dbPath = 'db.sqlite', telemetryUrl?, onBuildRotated?, maxResultBytes = 0, maxMemoryMB? })` (`baseUrl` defaults to `/db/${dbId}`).
+  - `web/worker_a.js` omits upstream's unused `4 MiB` IPC `scratchBufPtr` (SQLite reads in-process in C) and defaults WASM VA cap to `initialPages + 4096` (~384.5 MiB) unless `maxMemoryMB` overrides it, keeping `RETRY_SMALLER_POOL` (`64 → 32 → 16 MB`).
+  - `db.close()` immediately rejects queued queries with `DatabaseClosedError` (`code: 'DB_CLOSED'`), waits up to `1000 ms` for Worker B telemetry flush + OPFS close, then unconditionally `terminate()`s both workers.
 
 ---
 
@@ -86,7 +96,10 @@ Replaces JSON serialization so `SQLITE_BLOB` (`0x00..0xFF`) and 64-bit integers 
 ```text
 /home/nedjmo/stream-db/
 ├── AGENTS.md                        # Project invariants, build & test commands
+├── GLOSSARY.md                      # Canonical ubiquitous language (zero impl details)
 ├── PLAN.md                          # This architecture & M0-M6 TDD roadmap
+├── docs/
+│   └── adr/                         # Lean ADRs (0001-0004) for hard-to-reverse decisions
 ├── Makefile                         # fetch-sqlite, test, wasm, server, sample-db
 ├── go.mod                           # Root Go module (zero third-party deps)
 ├── package.json                     # Node/Playwright test scripts
@@ -139,7 +152,7 @@ Every step follows **`RED (failing test) → GREEN (minimal code) → Verificati
 - **Step 0.2:** Add SHA3-256 pinned `scripts/fetch_sqlite.sh`, `scripts/fetch_sqlite_test.sh`, and `make fetch-sqlite`; verify `externals/sqlite/VERSION.txt` & offline smoke test pass. Commit & push.
 
 ### Milestone 1 — Multi-DB Go HTTP 206 Server *(Model: Muse Ember 1.1)*
-- **Step 1.1 (RED):** Write `cmd/streamdb-server/main_test.go` covering COOP/COEP + MIME types, `/catalog.json`, `/db/{dbId}/manifest.bin`, `/db/{dbId}/packs/pak_*.bin` (Range 206, `If-Range` stripping, 416), path traversal rejection, and `POST /db/{dbId}/telemetry/transitions` (`507` cap, rate limit, no per-request `fsync`). Verify `go test -count=1 -v -race ./...` fails.
+- **Step 1.1 (RED):** Write `cmd/streamdb-server/main_test.go` covering COOP/COEP + MIME types, `/catalog.json`, `/db/{dbId}/manifest.bin`, `/db/{dbId}/pak_*.bin` (flat alongside `manifest.bin`, Range 206, `If-Range` stripping, 416), path traversal rejection, and `POST /db/{dbId}/telemetry/transitions` (`507` cap, rate limit, no per-request `fsync`). Verify `go test -count=1 -v -race ./...` fails.
 - **Step 1.2 (GREEN):** Implement `cmd/streamdb-server/main.go` and wire `make server`. Verify `go test -count=1 -v -race ./...` and `make server` pass. Commit & push.
 
 ### Milestone 2 — Custom SQLite VFS *(Model: Strong model or strict review)*
@@ -147,18 +160,18 @@ Every step follows **`RED (failing test) → GREEN (minimal code) → Verificati
 - **Step 2.2 (GREEN):** Implement `src/sqlite_vfs/stream_vfs.c` (`sqlite3_os_init`/`end`, `io_methods` v1, `VfsFs` backend, `streamdb_vfs_*_size()`). Verify `make test` passes under ASan/UBSan. Commit & push.
 - **Step 2.3 (INTEGRATION):** Add real VFSI-packed SQLite DB in a `VfsClientContext` + `VfsFs` arena (`FRAME_READY` + simulated Worker B pthread miss-fill & build-rotation test) under `-fsanitize=thread`. Verify `make test` passes. Commit & push.
 
-### Milestone 3 — Binary-Safe Query Boundary *(Model: Muse Ember 1.1)*
-- **Step 3.1 (RED/GREEN — C):** Add `streamdb_query_bin`, `streamdb_free`, `streamdb_last_error`, `streamdb_last_errcode` tests in `stream_vfs_test.c` (`NULL`, `INT64` incl. `> 2^53`, `REAL`, UTF-8 `TEXT`, `0x00..0xFF` `BLOB`, 0 rows, SQL error, build rotation) and implement in `stream_vfs.c`. Verify `make test` passes under ASan. Commit & push.
-- **Step 3.2 (RED/GREEN — JS):** Write `web/query_codec.test.mjs` and implement `web/query_codec.mjs`. Verify `node --test web/query_codec.test.mjs` passes. Commit & push.
+### Milestone 3 — Binary-Safe Query & Bind Boundary *(Model: Muse Ember 1.1)*
+- **Step 3.1 (RED/GREEN — C):** Add `streamdb_query_bin` (with positional `?` binary params, single-statement check, optional `max_result_bytes`, clean `SQLITE_NOMEM` recovery), `streamdb_free`, `streamdb_last_error`, `streamdb_last_errcode` tests in `stream_vfs_test.c` (`NULL`, `INT64` incl. `> 2^53`, `REAL`, UTF-8 `TEXT`, `0x00..0xFF` `BLOB`, 0 rows, SQL error, multi-statement rejection, `SQLITE_TOOBIG`, build rotation) and implement in `stream_vfs.c`. Verify `make test` passes under ASan. Commit & push.
+- **Step 3.2 (RED/GREEN — JS):** Write `web/query_codec.test.mjs` and implement `web/query_codec.mjs` (both `encodeParams` and `decodeQueryResult`). Verify `node --test web/query_codec.test.mjs` passes. Commit & push.
 
 ### Milestone 4 — Single-WASM Build & Worker A/B Runtime *(Model: Strong model for 4.1 & 4.3; Muse Ember 1.1 for 4.2 & 4.4)*
 - **Step 4.1:** Wire `make wasm` in `Makefile` (`emcc -O2 -pthread ...`) producing `web/streamdb.js` + `web/streamdb.wasm`. Verify clean build. Commit & push.
-- **Step 4.2 (RED/GREEN):** Write `web/worker_b_helpers.test.mjs` + `web/worker_b_helpers.mjs` + `web/worker_b.js` (per-`dbId` `cache_${dbId}.opfs`, URL-rewriting + byte-counting `fetchFn`, `FLUSH_TELEMETRY` → `TELEM_FLUSHED`). Verify `node --test web/worker_b_helpers.test.mjs` passes. Commit & push.
-- **Step 4.3:** Implement `web/worker_a.js` (shared `WebAssembly.Memory`, exported struct sizes, `ARENA_READY`, `OPEN_DB`/`QUERY`/`CLOSE_DB`/`BUILD_ROTATED`, transferable BLOBs) + protocol unit test. Commit & push.
-- **Step 4.4 (RED/GREEN):** Write `web/streamdb_client.test.mjs` and implement `web/streamdb_client.mjs` (`StreamDB.open`, `query`, `getStats`, `close`; main thread never touches SAB). Verify `node --test web/*.test.mjs` passes. Commit & push.
+- **Step 4.2 (RED/GREEN):** Write `web/worker_b_helpers.test.mjs` + `web/worker_b_helpers.mjs` + `web/worker_b.js` (per-`dbId` `cache_${dbId}.opfs` + **Stream-Only Mode** fallback, URL-rewriting stripping `/packs/` to `<baseUrl>/pak_*`, `404`/`405` telemetry suppression, byte-counting `fetchFn`, `FLUSH_TELEMETRY` → `TELEM_FLUSHED` + OPFS close). Verify `node --test web/worker_b_helpers.test.mjs` passes. Commit & push.
+- **Step 4.3:** Implement `web/worker_a.js` (shared `WebAssembly.Memory` with optional `maxMemoryMB` + `RETRY_SMALLER_POOL`, no `4 MiB` `scratchBufPtr`, exported struct sizes, `ARENA_READY`, `OPEN_DB`/`QUERY`/`CLOSE_DB`/`BUILD_ROTATED`, transferable BLOBs) + protocol unit test. Commit & push.
+- **Step 4.4 (RED/GREEN):** Write `web/streamdb_client.test.mjs` and implement `web/streamdb_client.mjs` (`StreamDB.open`, FIFO-queued `query(sql, params?)`, `getStats`, `close` rejecting pending queries with `DatabaseClosedError` + `1000 ms` flush cap + worker termination, `BuildRotatedError` + `onBuildRotated`; main thread never touches SAB). Verify `node --test web/*.test.mjs` passes. Commit & push.
 
 ### Milestone 5 — Sample DB Pipeline & SQL Playground *(Model: Muse Ember 1.1)*
-- **Step 5.1:** Create `scripts/gen_sample_db.py` (~15 MB deterministic `products`, `events`, `docs_fts` FTS5, `binary_assets` BLOBs, `--page-size 8192`) + small `secondary` DB + `make sample-db` (`markov-pack -in-dir -block-shift 16` + `data/catalog.json`). Verify artifacts generate cleanly. Commit & push.
+- **Step 5.1:** Create `scripts/gen_sample_db.py` (~15 MB deterministic `products`, `events`, `docs_fts` FTS5, `binary_assets` BLOBs, `--page-size 8192`) writing `data/raw/demo/db.sqlite` + small `data/raw/secondary/db.sqlite` + `make sample-db` (`markov-pack -in-dir -block-shift 16` + `data/catalog.json`). Verify artifacts generate cleanly. Commit & push.
 - **Step 5.2:** Create `web/index.html` minimal SQL console + DB switcher + live HUD (L1/L2/L3 + `bytesTransferred / totalDbBytes` + build-rotation banner). Commit & push.
 
 ### Milestone 6 — Playwright E2E Suite & Page-Size Bake-off *(Model: Muse Ember 1.1)*
