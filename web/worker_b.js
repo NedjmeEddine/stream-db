@@ -45,6 +45,19 @@ function buildStats() {
     };
 }
 
+function closeOpfsNow() {
+    if (core) {
+        core.opfsHandle = null;
+        core.opfsEnabled = false;
+    }
+    if (opfsHandle) {
+        try {
+            opfsHandle.close();
+        } catch {}
+        opfsHandle = null;
+    }
+}
+
 async function shutdown(reason) {
     if (closing) return;
     closing = true;
@@ -52,6 +65,10 @@ async function shutdown(reason) {
         if (core) {
             core.idleOPFSWriteBehind();
             core.flushOPFS();
+        }
+        // Flush and release the exclusive OPFS lock before awaiting any network telemetry.
+        closeOpfsNow();
+        if (core) {
             core.flushTelemetry(reason || 'close');
             if (stats.lastTelemPromise) {
                 await Promise.race([
@@ -59,16 +76,9 @@ async function shutdown(reason) {
                     new Promise((r) => setTimeout(r, 250)),
                 ]);
             }
-            core.opfsHandle = null;
-            core.opfsEnabled = false;
         }
     } finally {
-        if (opfsHandle) {
-            try {
-                opfsHandle.close();
-            } catch {}
-            opfsHandle = null;
-        }
+        closeOpfsNow();
         if (doorbellWorker) {
             try {
                 doorbellWorker.terminate();
