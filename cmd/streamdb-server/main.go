@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -90,7 +91,6 @@ type rateWindow struct {
 type Server struct {
 	dataDir        string
 	transitionsDir string
-	webDir         string
 	webHandler     http.Handler
 	maxLogBytes    int64
 	telemetryRPM   int
@@ -118,7 +118,6 @@ func newServer(cfg Config) *Server {
 	return &Server{
 		dataDir:        cfg.DataDir,
 		transitionsDir: cfg.TransitionsDir,
-		webDir:         cfg.WebDir,
 		webHandler:     webHandler,
 		maxLogBytes:    cfg.MaxLogBytes,
 		telemetryRPM:   cfg.TelemetryRPM,
@@ -367,8 +366,9 @@ func (s *Server) loadDBSnapshot(dbID string) (*dbSnapshot, error) {
 	if s.transitionsDir != "" {
 		logFile, logSize, err = openTransitionLog(filepath.Join(s.transitionsDir, dbID), h)
 		if err != nil {
-			closePacks()
-			return nil, err
+			log.Printf("telemetry disabled for %s: %v", dbID, err)
+			logFile = nil
+			logSize = 0
 		}
 	}
 
@@ -587,6 +587,13 @@ func (s *Server) handleDB(w http.ResponseWriter, r *http.Request, rest string) {
 	http.NotFound(w, r)
 }
 
+func writeDBError(w http.ResponseWriter, dbID string, code int, err error) {
+	if code >= http.StatusInternalServerError {
+		log.Printf("db %s load error: %v", dbID, err)
+	}
+	http.Error(w, http.StatusText(code), code)
+}
+
 func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request, dbID string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -594,7 +601,7 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request, dbID str
 	}
 	snap, code, err := s.acquireDB(dbID)
 	if err != nil {
-		http.Error(w, err.Error(), code)
+		writeDBError(w, dbID, code, err)
 		return
 	}
 	defer snap.mu.RUnlock()
@@ -612,7 +619,7 @@ func (s *Server) handlePack(w http.ResponseWriter, r *http.Request, dbID, filena
 	}
 	snap, code, err := s.acquireDB(dbID)
 	if err != nil {
-		http.Error(w, err.Error(), code)
+		writeDBError(w, dbID, code, err)
 		return
 	}
 	defer snap.mu.RUnlock()
@@ -643,7 +650,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request, dbID st
 
 	snap, code, err := s.acquireDB(dbID)
 	if err != nil {
-		http.Error(w, err.Error(), code)
+		writeDBError(w, dbID, code, err)
 		return
 	}
 	defer snap.mu.RUnlock()

@@ -408,7 +408,7 @@ func TestMultiDBManifestAndRangePacks(t *testing.T) {
 	}
 	wg.Wait()
 
-	// 7. Unknown dbId / missing pack -> 404; invalid dbId -> 400
+	// 7. Unknown dbId / missing pack -> 404 (without leaking local paths); invalid dbId -> 400
 	for _, tc := range []struct {
 		path string
 		want int
@@ -422,9 +422,13 @@ func TestMultiDBManifestAndRangePacks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", tc.path, err)
 		}
+		errBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != tc.want {
 			t.Errorf("GET %s status = %d, want %d", tc.path, resp.StatusCode, tc.want)
+		}
+		if strings.Contains(string(errBody), tmpDir) || strings.Contains(string(errBody), "no such file") {
+			t.Errorf("GET %s leaked internal path in error body: %q", tc.path, string(errBody))
 		}
 	}
 }
@@ -601,6 +605,73 @@ func TestPerDBTelemetryValidationCapAndRateLimit(t *testing.T) {
 	}
 	if wantLen2 := 16 + workers*4; len(raw2) != wantLen2 {
 		t.Fatalf("db2 log len = %d, want %d", len(raw2), wantLen2)
+	}
+}
+
+func TestCorruptTelemetryLogDoesNotBreakReadsAndRateLimiterCapsEntries(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	transDir := filepath.Join(tmpDir, "transitions")
+
+	demo := writeTestDBBuild(t, filepath.Join(dataDir, "db", "demo"), 2, 0, 2, 0x9988776655443322, 0)
+
+	// Pre-populate a 20-byte corrupt transition log (>= 16 bytes with bad magic)
+	badLog := filepath.Join(transDir, "demo", fmt.Sprintf("transitions_%s.log", demo.etagHex))
+	if err := os.MkdirAll(filepath.Dir(badLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badLog, bytes.Repeat([]byte{0xAB}, 20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newServer(Config{
+		DataDir:        dataDir,
+		TransitionsDir: transDir,
+		TelemetryRPM:   60,
+	})
+	defer srv.Close()
+
+	handler := srv.Handler()
+
+	// 1. Reads still succeed (200 manifest, 206 pack) despite broken telemetry log
+	rwMan := httptest.NewRecorder()
+	handler.ServeHTTP(rwMan, httptest.NewRequest(http.MethodGet, "/db/demo/manifest.bin", nil))
+	if rwMan.Code != http.StatusOK {
+		t.Fatalf("manifest status with broken telemetry log = %d, want 200", rwMan.Code)
+	}
+
+	reqPack := httptest.NewRequest(http.MethodGet, "/db/demo/"+demo.packFiles[0], nil)
+	reqPack.Header.Set("Range", "bytes=0-63")
+	rwPack := httptest.NewRecorder()
+	handler.ServeHTTP(rwPack, reqPack)
+	if rwPack.Code != http.StatusPartialContent {
+		t.Fatalf("pack status with broken telemetry log = %d, want 206", rwPack.Code)
+	}
+
+	// 2. Telemetry POST returns 507 so the client stops posting
+	reqTel := httptest.NewRequest(http.MethodPost, "/db/demo/telemetry/transitions?build="+demo.etagHex, bytes.NewReader(encodeTransitionRec(2, 0, 1)))
+	reqTel.RemoteAddr = "10.2.0.1:1234"
+	rwTel := httptest.NewRecorder()
+	handler.ServeHTTP(rwTel, reqTel)
+	if rwTel.Code != http.StatusInsufficientStorage {
+		t.Fatalf("telemetry status with broken log = %d, want 507", rwTel.Code)
+	}
+
+	// 3. Rate limiter bounds map to maxLimiterEntries (4096) across 4100 distinct IPs
+	for i := 0; i < 4100; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/db/demo/telemetry/transitions?build="+demo.etagHex, bytes.NewReader(encodeTransitionRec(2, 0, 1)))
+		req.RemoteAddr = fmt.Sprintf("10.%d.%d.%d:1234", (i>>16)&0xFF, (i>>8)&0xFF, i&0xFF)
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		if rw.Code == http.StatusTooManyRequests {
+			t.Fatalf("fresh IP %s unexpectedly rate-limited", req.RemoteAddr)
+		}
+	}
+	srv.limiterMu.Lock()
+	limiterCount := len(srv.limiters)
+	srv.limiterMu.Unlock()
+	if limiterCount > maxLimiterEntries {
+		t.Fatalf("rate limiter map grew to %d, want <= %d", limiterCount, maxLimiterEntries)
 	}
 }
 
