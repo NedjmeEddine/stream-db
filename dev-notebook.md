@@ -1,0 +1,58 @@
+# `stream-db` Dev Notebook
+
+Living engineering log of settled decisions, `ponytail-review` / audit findings, and edge-case checklists. Skim the relevant section **before** coding a new milestone so past mistakes are avoided upfront.
+
+---
+
+## 1. Settled Decisions & Hard Invariants (`PLAN.md`, `PRD.md`, `GLOSSARY.md`, `docs/adr/0001–0004`)
+
+- **In-process single-WASM (ADR 0001):** Compile pinned SQLite `3.55.0` amalgamation + `src/sqlite_vfs/stream_vfs.c` + unmodified `externals/vfs-streamer` C files into one Emscripten ES6 module (`web/streamdb.js` + `web/streamdb.wasm`). Never patch `externals/vfs-streamer` from this repo.
+- **SQLite compile flags:** `-O2 -pthread -DSQLITE_THREADSAFE=0 -DSQLITE_OS_OTHER=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_MAX_MMAP_SIZE=0 -DSQLITE_ENABLE_FTS5 -DSQLITE_OMIT_LOAD_EXTENSION=1`. Strict single-thread confinement in Worker A.
+- **Static-CDN-first flat layout:** **Packs** live flat alongside `manifest.bin` (`<baseUrl>/manifest.bin`, `<baseUrl>/pak_<etag>_<idx>.bin`). VFSI TOC packaging only (`markov-pack -in-dir -block-shift 16`); canonical archive filename is `db.sqlite` (overridable via `dbPath`).
+- **Binary query/bind protocol (ADR 0002):** `STREAMDB_RES_V1` little-endian buffer for single-statement `db.query(sql, params?)` with positional `?` bindings (`NULL`, `INT64`, `FLOAT64`, `TEXT`, `BLOB`). Default `maxResultBytes = 0` (unlimited) with clean `SQLITE_NOMEM` recovery. Unsafe `INT64` decodes to `BigInt`; `BLOB` copies to transferable `Uint8Array`.
+- **Prefetch & geometry (ADR 0003):** Cold-start **Manifests** + passive best-effort telemetry in v1. **Never call `vfs_fs_hint_cold`** on SQLite **Pages**. Start with `8192`-byte **Pages** @ `64 KiB` **Blocks**; lock final default empirically in M6 (`4096` vs `8192` vs `65536`).
+- **Worker & OPFS isolation (ADR 0004):** Dedicated Worker A + Worker B per open **Database**. Per-`dbId` OPFS (`cache_${dbId}.opfs`) with **Stream-Only Mode** fallback on `NoModificationAllowedError`. `db.close()` immediately rejects queued queries (`DatabaseClosedError`) and terminates both workers after `<= 1000 ms` cleanup. **Build Rotation** fails fast (`BuildRotatedError`, `code: 'BUILD_ROTATED'`).
+- **Cross-origin & SAB boundary:** Every HTML/worker/WASM response carries `COOP: same-origin` + `COEP: require-corp`. Main thread never touches `SharedArrayBuffer`, `wasmMemory.buffer`, or `Atomics.wait()`. Never replace `web/` symlinks with copies.
+
+---
+
+## 2. Audit & Review Findings Log
+
+### Milestone 1 — Multi-DB Go HTTP 206 Server (`cmd/streamdb-server`, `7f1a3ef` → `9a93124`)
+
+| Category | What went wrong | Fix applied | Reusable rule for future work |
+|---|---|---|---|
+| **Concurrency** *(TDD 1C)* | Concurrent cold requests to the same `dbId` raced inside `loadDBSnapshot` → `openTransitionLog` (`Truncate`/`Write` on the same new file caused `500`s). | Added `loadMu` serialization around cold per-`dbId` loads with double-checked map lookup. | Always serialize lazy per-key disk/resource initialization and test cold concurrent first-hit under `-race` / TSan. |
+| **Security** *(`ponytail-review` #1)* | `http.Error(w, err.Error(), code)` echoed raw `*os.PathError` strings into `404`/`500` responses, leaking full server directory paths. | Added `writeDBError` returning `http.StatusText(code)` and logging `5xx` errors server-side only. | Never write raw OS or internal errors into external HTTP/API error messages. |
+| **Fault isolation** *(`ponytail-review` #2)* | `openTransitionLog` failure (read-only `./transitions` or corrupt `>= 16`-byte log) aborted `loadDBSnapshot`, causing `500` on all `manifest.bin` and `pak_*.bin` reads. | Log error and leave `logFile = nil` so reads stay `200`/`206` and telemetry POSTs return `507`. | Optional/best-effort subsystems (telemetry, caches, metrics) must degrade non-fatally and never break primary reads. |
+| **Missing test** *(`ponytail-review` #3)* | Bounded 4,096-IP eviction loop in `checkRateLimit` was never exercised by tests (~15 IPs used). | Added 4,100-IP loop in `TestCorruptTelemetryLogDoesNotBreakReadsAndRateLimiterCapsEntries` asserting `len(limiters) <= 4096`. | Any memory/size cap or eviction branch needs one test that actually crosses the cap (`limit + k`). |
+| **Dead code** *(`ponytail-review` #4)* | `Server.webDir` was assigned in `newServer` and never read (`webHandler` was used instead). | Deleted unused `webDir` field. | Check that every struct field and config option is read before committing. |
+
+---
+
+## 3. Pre-Code Edge-Case Checklist (Upcoming Milestones)
+
+### Milestone 2 — Custom SQLite VFS (`src/sqlite_vfs/`)
+- [ ] Keep `<stdatomic.h>`, `vfs_client.h`, and `vfs_fs.h` out of `.h` files (forward-declare `struct VfsFs;` / `struct VfsClientContext;`).
+- [ ] Set `pFile->pMethods = NULL` on **every** error return from `xOpen`; reject `-wal`, `-journal`, and write/create flags with `SQLITE_CANTOPEN`.
+- [ ] In `xRead`: distinguish true EOF (`offset + rc >= file_size` → zero-fill tail + `SQLITE_IOERR_SHORT_READ`) from mid-read partial error (`SQLITE_IOERR_READ`, **never** zero-fill).
+- [ ] Latch sticky `build_rotated = 1` on `VFS_FS_ERR_BUILD_ROTATED (-2)`; never call `vfs_fs_hint_cold` on SQLite pages.
+- [ ] Export `streamdb_vfs_client_ctx_size()` and `streamdb_vfs_fs_struct_size()` (never hardcode struct sizes in JS).
+- [ ] Verify native tests under both `-fsanitize=address,undefined` and `-fsanitize=thread` (including cold/concurrent arena miss-fill + mid-query build rotation).
+
+### Milestone 3 — Binary Query & Bind Boundary (`stream_vfs.c`, `web/query_codec.mjs`)
+- [ ] Reject multi-statement SQL explicitly (check `pzTail` after `sqlite3_prepare_v2`).
+- [ ] Check every `malloc`/`realloc` for `NULL`, free partial buffers, and return `SQLITE_NOMEM` leaving `sqlite3*` healthy for subsequent queries.
+- [ ] Use `memcpy` for little-endian scalar writes (no unaligned pointer casts); round-trip `NULL`, unsafe `INT64` (`BigInt`), `FLOAT64`, UTF-8 `TEXT`, and `0x00..0xFF` `BLOB`.
+- [ ] Always free the C result buffer inside JS `try / finally` even if decoding throws.
+
+### Milestone 4 — Single-WASM Build, Worker A/B & SDK (`Makefile`, `web/`)
+- [ ] Main thread (`streamdb_client.mjs`) never touches `SharedArrayBuffer`, `wasmMemory.buffer`, or `Atomics.wait()`.
+- [ ] `worker_b.js`: strip `/packs/` → `${baseUrl}/pak_*`, map telemetry `404`/`405` → `507`, tally `bytesTransferred`/`packRequests` without consuming `resp.arrayBuffer()`, partition OPFS by `cache_${dbId}.opfs` with **Stream-Only Mode** fallback.
+- [ ] `worker_a.js`: omit upstream's unused `4 MiB` `scratchBufPtr`, honor `maxMemoryMB` override and `RETRY_SMALLER_POOL` (`64 → 32 → 16 MB`).
+- [ ] `db.close()`: reject queued queries immediately with `DatabaseClosedError` (`DB_CLOSED`), cap telemetry flush + OPFS close wait at `<= 1000 ms`, then unconditionally `terminate()` both workers.
+
+### Milestones 5–6 — Sample DB, Playground, E2E & Geometry Bake-Off
+- [ ] Keep `web/` symlinks into `externals/vfs-streamer/client/web/` intact and `data/` gitignored.
+- [ ] Install Playwright with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install`; launch Chromium with `--no-sandbox --enable-features=SharedArrayBuffer`.
+- [ ] Verify `< 10%` cold point-lookup bytes via both HUD and Playwright network listener, `0` pack fetches on warm reload and `demo → secondary → demo`, and clean `BuildRotatedError` on simulated `404` pack.
