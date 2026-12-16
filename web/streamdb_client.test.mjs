@@ -338,6 +338,17 @@ test('worker crash or FATAL after open latches fatal error so subsequent query/g
     await db2.close();
 });
 
+test('StreamDB.open rejects maxResultBytes above uint32 max to prevent wasm32 truncation', async () => {
+    await assert.rejects(
+        StreamDB.open({ dbId: 'demo', maxResultBytes: 0x100000000, _workerFactory: makeFactory() }),
+        RangeError,
+    );
+    await assert.rejects(
+        StreamDB.open({ dbId: 'demo', maxResultBytes: -1, _workerFactory: makeFactory() }),
+        RangeError,
+    );
+});
+
 test('streamdb_client.mjs never touches SharedArrayBuffer or Atomics on the main thread', () => {
     const src = fs.readFileSync(new URL('./streamdb_client.mjs', import.meta.url), 'utf8');
     assert.equal(/\bSharedArrayBuffer\b/.test(src), false);

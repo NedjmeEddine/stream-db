@@ -86,8 +86,8 @@ export class StreamDB {
         const rawTimeout = options.closeTimeoutMs ?? 1000;
         const closeTimeoutMs = Math.min(1000, Math.max(0, Number(rawTimeout) || 0));
 
-        if (!Number.isSafeInteger(maxResultBytes) || maxResultBytes < 0) {
-            throw new RangeError('maxResultBytes must be a non-negative safe integer');
+        if (!Number.isSafeInteger(maxResultBytes) || maxResultBytes < 0 || maxResultBytes > 0xFFFFFFFF) {
+            throw new RangeError('maxResultBytes must be an integer between 0 and 4294967295');
         }
 
         const factory = options._workerFactory || defaultWorkerFactory;
