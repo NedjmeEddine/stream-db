@@ -305,6 +305,39 @@ test('Build Rotation rejects in-flight and queued queries with BuildRotatedError
     await db.close();
 });
 
+test('worker crash or FATAL after open latches fatal error so subsequent query/getStats fail fast', async () => {
+    let workers;
+    const db = await StreamDB.open({
+        dbId: 'demo',
+        _workerFactory: makeFactory((w) => {
+            workers = w;
+            wireAutoBoot(w);
+        }),
+    });
+
+    const p1 = db.query('SELECT 1');
+    workers.workerA.emit('error', { message: 'oom crash' });
+
+    await assert.rejects(p1, (err) => err instanceof StreamDBError && err.code === 'WORKER_ERROR' && /oom crash/.test(err.message));
+    await assert.rejects(db.query('SELECT 2'), (err) => err instanceof StreamDBError && err.code === 'WORKER_ERROR');
+    await assert.rejects(db.getStats(), (err) => err instanceof StreamDBError && err.code === 'WORKER_ERROR');
+    await db.close();
+
+    // Also verify post-open Worker B FATAL message
+    let workers2;
+    const db2 = await StreamDB.open({
+        dbId: 'demo',
+        _workerFactory: makeFactory((w) => {
+            workers2 = w;
+            wireAutoBoot(w);
+        }),
+    });
+    workers2.workerB.emit('message', { type: 'FATAL', reason: 'storage failure' });
+    await assert.rejects(db2.query('SELECT 1'), (err) => err instanceof StreamDBError && err.code === 'WORKER_ERROR' && /storage failure/.test(err.message));
+    await assert.rejects(db2.getStats(), (err) => err instanceof StreamDBError && err.code === 'WORKER_ERROR');
+    await db2.close();
+});
+
 test('streamdb_client.mjs never touches SharedArrayBuffer or Atomics on the main thread', () => {
     const src = fs.readFileSync(new URL('./streamdb_client.mjs', import.meta.url), 'utf8');
     assert.equal(/\bSharedArrayBuffer\b/.test(src), false);

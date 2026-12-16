@@ -60,12 +60,12 @@ export class StreamDB {
         this._rotated = false;
         this._rotationError = null;
         this._notifiedRotated = false;
+        this._fatalError = null;
 
         this._onWorkerAMessage = (e) => this._handleWorkerAMessage(e.data || {});
         this._onWorkerBMessage = (e) => this._handleWorkerBMessage(e.data || {});
         this._onWorkerError = (e) => {
-            const msg = (e && e.message) ? e.message : 'worker crashed';
-            this._rejectAll(new StreamDBError(msg, { code: 'WORKER_ERROR' }));
+            this._handleFatal((e && e.message) ? e.message : 'worker crashed');
         };
 
         this._workerA.addEventListener('message', this._onWorkerAMessage);
@@ -236,6 +236,9 @@ export class StreamDB {
         if (this._rotated) {
             return Promise.reject(this._rotationError);
         }
+        if (this._fatalError) {
+            return Promise.reject(this._fatalError);
+        }
 
         return new Promise((resolve, reject) => {
             this._queue.push({ sql, paramsBytes, resolve, reject });
@@ -244,7 +247,7 @@ export class StreamDB {
     }
 
     _drainQueue() {
-        if (this._closed || this._rotated || this._activeQuery || this._queue.length === 0) {
+        if (this._closed || this._rotated || this._fatalError || this._activeQuery || this._queue.length === 0) {
             return;
         }
         const next = this._queue.shift();
@@ -299,6 +302,10 @@ export class StreamDB {
             this._handleBuildRotated(msg.reason);
             return;
         }
+        if (msg.type === 'FATAL') {
+            this._handleFatal(msg.reason || 'Worker B fatal error');
+            return;
+        }
         if (msg.type === 'STATS_RES') {
             const pending = this._pendingStats.get(msg.id);
             if (!pending) return;
@@ -329,6 +336,13 @@ export class StreamDB {
         }
     }
 
+    _handleFatal(message) {
+        if (!this._fatalError) {
+            this._fatalError = new StreamDBError(message || 'worker crashed', { code: 'WORKER_ERROR' });
+        }
+        this._rejectAll(this._fatalError);
+    }
+
     _rejectQueries(err) {
         if (this._activeQuery) {
             const active = this._activeQuery;
@@ -351,6 +365,9 @@ export class StreamDB {
     getStats() {
         if (this._closed) {
             return Promise.reject(new DatabaseClosedError());
+        }
+        if (this._fatalError) {
+            return Promise.reject(this._fatalError);
         }
         return new Promise((resolve, reject) => {
             const id = `stats-${this._nextId++}`;
