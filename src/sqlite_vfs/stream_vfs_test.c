@@ -653,6 +653,180 @@ static void test_vfsi_arena_pthread_miss_fill_and_build_rotation(void) {
     free(archive);
 }
 
+static uint32_t read_le32(const uint8_t* p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static int64_t read_le64_i(const uint8_t* p) {
+    int64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static double read_le64_f(const uint8_t* p) {
+    double v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static void put_le64_f(uint8_t* p, double v) { memcpy(p, &v, 8); }
+
+static int g_oom_fail_after = -1;
+static int g_oom_alloc_count = 0;
+
+static void* failing_realloc(void* ptr, size_t size) {
+    if (g_oom_fail_after >= 0 && g_oom_alloc_count >= g_oom_fail_after) {
+        return NULL;
+    }
+    g_oom_alloc_count++;
+    return realloc(ptr, size);
+}
+
+static void test_query_bin_roundtrip_and_errors(void) {
+    printf("  test_query_bin_roundtrip_and_errors...\n");
+    sqlite3* mem = NULL;
+    assert(sqlite3_open_v2(":memory:", &mem,
+                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK);
+    exec_ok(mem, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, f REAL, s TEXT, b BLOB);");
+    exec_ok(mem, "INSERT INTO t VALUES (1, NULL, 1.5, 'ok', X'000102');");
+
+    sqlite3_int64 db_sz = 0;
+    unsigned char* raw = sqlite3_serialize(mem, "main", &db_sz, 0);
+    assert(raw != NULL && db_sz > 0);
+    uint8_t* db_bytes = (uint8_t*)malloc((size_t)db_sz);
+    assert(db_bytes != NULL);
+    memcpy(db_bytes, raw, (size_t)db_sz);
+    sqlite3_free(raw);
+    assert(sqlite3_close(mem) == SQLITE_OK);
+
+    MockStore store = {
+        .name = "db.sqlite",
+        .data = db_bytes,
+        .size = (uint64_t)db_sz,
+        .force_short_rc = -1,
+    };
+    bind_mock(&store);
+
+    sqlite3* db = NULL;
+    assert(sqlite3_open_v2("db.sqlite", &db, SQLITE_OPEN_READONLY, STREAMDB_VFS_NAME) == SQLITE_OK);
+
+    /* 1. Positional '?' bind + echo of NULL, unsafe INT64 (> 2^53), FLOAT64, UTF-8 TEXT, 256-byte BLOB */
+    uint8_t all_bytes[256];
+    for (int i = 0; i < 256; i++) all_bytes[i] = (uint8_t)i;
+    const char* utf8 = "caf\xC3\xA9 \xF0\x9F\x9A\x80";
+    size_t utf8_len = strlen(utf8);
+    int64_t big_i64 = 9007199254740993LL; /* 2^53 + 1 */
+    double fval = -123.456789;
+
+    /* Encode 5 params: u32 count=5, NULL, INT64, FLOAT64, TEXT, BLOB */
+    uint8_t params[512];
+    size_t po = 0;
+    put_le32(params + po, 5); po += 4;
+    params[po++] = STREAMDB_TAG_NULL;
+    params[po++] = STREAMDB_TAG_INT64;
+    put_le64(params + po, (uint64_t)big_i64); po += 8;
+    params[po++] = STREAMDB_TAG_FLOAT64;
+    put_le64_f(params + po, fval); po += 8;
+    params[po++] = STREAMDB_TAG_TEXT;
+    put_le32(params + po, (uint32_t)utf8_len); po += 4;
+    memcpy(params + po, utf8, utf8_len); po += utf8_len;
+    params[po++] = STREAMDB_TAG_BLOB;
+    put_le32(params + po, 256u); po += 4;
+    memcpy(params + po, all_bytes, 256); po += 256;
+
+    uint8_t* out = NULL;
+    size_t out_len = 0;
+    int rc = streamdb_query_bin(
+        db,
+        "SELECT ? AS c_null, ? AS c_int, ? AS c_real, ? AS c_text, ? AS c_blob, X'' AS c_empty_blob; -- trailing comment\n",
+        params, po, 0, &out, &out_len);
+    assert(rc == SQLITE_OK && out != NULL && out_len > 8);
+
+    size_t off = 0;
+    uint32_t cols = read_le32(out + off); off += 4;
+    uint32_t rows = read_le32(out + off); off += 4;
+    assert(cols == 6 && rows == 1);
+
+    const char* expected_cols[6] = {"c_null", "c_int", "c_real", "c_text", "c_blob", "c_empty_blob"};
+    for (uint32_t c = 0; c < cols; c++) {
+        uint32_t nlen = read_le32(out + off); off += 4;
+        assert(nlen == strlen(expected_cols[c]));
+        assert(memcmp(out + off, expected_cols[c], nlen) == 0);
+        off += nlen;
+    }
+
+    assert(out[off++] == STREAMDB_TAG_NULL);
+    assert(out[off++] == STREAMDB_TAG_INT64);
+    assert(read_le64_i(out + off) == big_i64); off += 8;
+    assert(out[off++] == STREAMDB_TAG_FLOAT64);
+    assert(read_le64_f(out + off) == fval); off += 8;
+    assert(out[off++] == STREAMDB_TAG_TEXT);
+    assert(read_le32(out + off) == utf8_len); off += 4;
+    assert(memcmp(out + off, utf8, utf8_len) == 0); off += utf8_len;
+    assert(out[off++] == STREAMDB_TAG_BLOB);
+    assert(read_le32(out + off) == 256u); off += 4;
+    assert(memcmp(out + off, all_bytes, 256) == 0); off += 256;
+    assert(out[off++] == STREAMDB_TAG_BLOB);
+    assert(read_le32(out + off) == 0u); off += 4;
+    assert(off == out_len);
+    streamdb_free(out);
+    out = NULL;
+
+    /* 2. Zero-row result keeps column metadata */
+    rc = streamdb_query_bin(db, "SELECT id, s FROM t WHERE id = -1;", NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_OK && out != NULL);
+    assert(read_le32(out + 0) == 2);
+    assert(read_le32(out + 4) == 0);
+    streamdb_free(out);
+    out = NULL;
+
+    /* 3. Multi-statement rejection & trailing syntax error */
+    rc = streamdb_query_bin(db, "SELECT 1; SELECT 2;", NULL, 0, 0, &out, &out_len);
+    assert(rc != SQLITE_OK && out == NULL && out_len == 0);
+    assert(streamdb_last_errcode(db) != SQLITE_OK);
+    assert(strlen(streamdb_last_error(db)) > 0);
+
+    rc = streamdb_query_bin(db, "SELECT 1; SYNTAX BROKEN", NULL, 0, 0, &out, &out_len);
+    assert(rc != SQLITE_OK && out == NULL && out_len == 0);
+
+    /* 4. Malformed params_buf rejection */
+    uint8_t bad_params[5] = {1, 0, 0, 0, 99}; /* count=1, invalid tag 99 */
+    rc = streamdb_query_bin(db, "SELECT ?;", bad_params, sizeof(bad_params), 0, &out, &out_len);
+    assert(rc != SQLITE_OK && out == NULL);
+
+    /* 5. max_result_bytes -> SQLITE_TOOBIG */
+    rc = streamdb_query_bin(db, "SELECT 'abcdefghijklmnopqrstuvwxyz';", NULL, 0, 12, &out, &out_len);
+    assert(rc == SQLITE_TOOBIG && out == NULL && out_len == 0);
+    assert(streamdb_last_errcode(db) == SQLITE_TOOBIG);
+
+    /* 6. Simulated OOM mid-serialization -> SQLITE_NOMEM with zero leaks */
+    streamdb_set_realloc_hook(failing_realloc);
+    g_oom_alloc_count = 0;
+    g_oom_fail_after = 0; /* immediate OOM */
+    rc = streamdb_query_bin(db, "SELECT id, s FROM t;", NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_NOMEM && out == NULL && out_len == 0);
+    assert(streamdb_last_errcode(db) == SQLITE_NOMEM);
+
+    g_oom_alloc_count = 0;
+    g_oom_fail_after = 1; /* OOM on subsequent realloc growth */
+    rc = streamdb_query_bin(db,
+        "SELECT printf('%0300d', 1), printf('%0300d', 2) FROM t;",
+        NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_NOMEM && out == NULL && out_len == 0);
+    streamdb_set_realloc_hook(NULL);
+
+    /* 7. DB remains healthy after all error/OOM paths */
+    rc = streamdb_query_bin(db, "SELECT id FROM t;", NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_OK && out != NULL);
+    assert(read_le32(out + 0) == 1 && read_le32(out + 4) == 1);
+    streamdb_free(out);
+
+    assert(streamdb_close(db) == SQLITE_OK);
+    free(db_bytes);
+}
+
 int main(void) {
     assert(sqlite3_initialize() == SQLITE_OK);
     test_struct_size_exports();
@@ -660,6 +834,7 @@ int main(void) {
     test_xread_eof_midread_and_build_rotation();
     test_real_sqlite_queries_and_fts5_zero_temp_opens();
     test_vfsi_arena_pthread_miss_fill_and_build_rotation();
+    test_query_bin_roundtrip_and_errors();
     assert(sqlite3_shutdown() == SQLITE_OK);
     printf("ALL stream_vfs tests PASSED.\n");
     return 0;
