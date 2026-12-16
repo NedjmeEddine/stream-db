@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "test:unit": "node --test web/*.test.mjs",
+    "test:unit": "node --test web/*_*.test.mjs",
     "test:e2e": "node web/e2e.test.mjs"
   },
   "devDependencies": {
