@@ -72,7 +72,12 @@ function makeFakeWasmHarness(opts = {}) {
             unmountedFs = fsPtr;
             return 0;
         },
-        _vfs_fs_stat(_fsPtr, _pathPtr, sizeOutPtr) {
+        _vfs_fs_stat(_fsPtr, pathPtr, sizeOutPtr) {
+            const u8 = new Uint8Array(mem.buffer);
+            let end = pathPtr;
+            while (u8[end] !== 0) end++;
+            const path = new TextDecoder().decode(u8.slice(pathPtr, end));
+            if (path.startsWith('/')) return Offsets.VFS_FS_ERR_INVALID_PATH;
             new DataView(mem.buffer, sizeOutPtr, 8).setBigUint64(0, BigInt(opts.dbSize ?? 15_000_000), true);
             return 0;
         },
@@ -280,7 +285,7 @@ test('WorkerACore grows TOC buffer on -103, reads fresh view after memory.grow()
         arenaBytes: 64 * 1024,
     });
 
-    core.handleMainMessage({ type: 'OPEN_DB', id: '1', dbPath: 'db.sqlite' });
+    core.handleMainMessage({ type: 'OPEN_DB', id: '1', dbPath: '/db.sqlite' });
     assert.equal(h.mountCalls, 2);
     assert.deepEqual(toMain[0].msg, {
         type: 'OPEN_DB_RES',
@@ -343,7 +348,7 @@ test('WorkerACore always calls _streamdb_free in finally when decoding throws, h
         effectivePoolMB: 16,
         arenaBytes: 64 * 1024,
     });
-    core.handleMainMessage({ type: 'OPEN_DB', id: '1', dbPath: 'db.sqlite' });
+    core.handleMainMessage({ type: 'OPEN_DB', id: '1', dbPath: '/db.sqlite' });
 
     // Query 1: decode throws -> _streamdb_free MUST still be called!
     core.handleMainMessage({ type: 'QUERY', id: '2', sql: 'SELECT 1' });

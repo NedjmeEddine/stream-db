@@ -161,7 +161,7 @@ export class WorkerACore {
 
     handleOpenDb(msg) {
         const mod = this.wasmModule;
-        const dbPath = msg.dbPath || 'db.sqlite';
+        const dbPath = (msg.dbPath || 'db.sqlite').replace(/^\//, '');
 
         new DataView(this.wasmMemory.buffer, this.outPtr, 4).setUint32(0, 0, true);
         let rc = mod._vfs_fs_mount(
