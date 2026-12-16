@@ -208,6 +208,45 @@ test('WorkerACore retries smaller pool on Memory OOM, respects maxMemoryMB, and 
     assert.ok(!sizes.includes(4 * 1024 * 1024));
 });
 
+test('WorkerACore requests RETRY_SMALLER_POOL when maxMemoryMB is tighter than initial pool + base heap', async () => {
+    const h = makeFakeWasmHarness();
+    const toB = [];
+    const memCalls = [];
+
+    const core = new WorkerACore({
+        createMemory(desc) {
+            memCalls.push(desc);
+            return h.mem;
+        },
+        createModule: async () => h.mod,
+        postToMain: () => {},
+        postToWorkerB: (msg) => toB.push(msg),
+    });
+
+    core.configure({ maxMemoryMB: 100 });
+    // 64.5 MiB arena -> initialPages = 1024 + 1032 = 2056 > 1600 (100 MiB)
+    await core.handleWorkerBMessage({
+        type: 'GEOMETRY',
+        manifestHeaderBytes: new Uint8Array(32),
+        effectivePoolMB: 64,
+        arenaBytes: 0x80000 + 64 * 1024 * 1024,
+    });
+    assert.equal(memCalls.length, 0);
+    assert.equal(toB[0].type, 'RETRY_SMALLER_POOL');
+
+    // 32.5 MiB arena -> initialPages = 1024 + 520 = 1544 <= 1600 -> succeeds at maximum 1600
+    await core.handleWorkerBMessage({
+        type: 'GEOMETRY',
+        manifestHeaderBytes: new Uint8Array(32),
+        effectivePoolMB: 32,
+        arenaBytes: 0x80000 + 32 * 1024 * 1024,
+    });
+    assert.equal(memCalls.length, 1);
+    assert.equal(memCalls[0].initial, 1544);
+    assert.equal(memCalls[0].maximum, 1600);
+    assert.equal(toB[1].type, 'ARENA_READY');
+});
+
 test('WorkerACore grows TOC buffer on -103, reads fresh view after memory.grow(), transfers BLOBs, and frees in finally', async () => {
     let payloadPtr = 0;
     const h = makeFakeWasmHarness({

@@ -59,7 +59,14 @@ export class WorkerACore {
             let maximumPages = Math.min(65536, initialPages + 4096);
             if (this.maxMemoryMB > 0) {
                 const requestedPages = Math.ceil((this.maxMemoryMB * 1024 * 1024) / 65536);
-                maximumPages = Math.max(initialPages, Math.min(65536, requestedPages));
+                if (requestedPages < initialPages) {
+                    this.postToWorkerB({
+                        type: 'RETRY_SMALLER_POOL',
+                        reason: `initial memory (${initialPages} pages) exceeds maxMemoryMB (${this.maxMemoryMB} MB)`,
+                    });
+                    return;
+                }
+                maximumPages = Math.min(65536, requestedPages);
             }
 
             try {

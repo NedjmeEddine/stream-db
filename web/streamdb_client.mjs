@@ -89,6 +89,11 @@ export class StreamDB {
         if (!Number.isSafeInteger(maxResultBytes) || maxResultBytes < 0 || maxResultBytes > 0xFFFFFFFF) {
             throw new RangeError('maxResultBytes must be an integer between 0 and 4294967295');
         }
+        if (options.maxMemoryMB !== undefined && options.maxMemoryMB !== null) {
+            if (typeof options.maxMemoryMB !== 'number' || !Number.isFinite(options.maxMemoryMB) || options.maxMemoryMB <= 0 || options.maxMemoryMB > 4096) {
+                throw new RangeError('maxMemoryMB must be a finite number between 1 and 4096');
+            }
+        }
 
         const factory = options._workerFactory || defaultWorkerFactory;
         if (!options._workerFactory && typeof globalThis.crossOriginIsolated === 'boolean' && !globalThis.crossOriginIsolated) {
