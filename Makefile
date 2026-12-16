@@ -10,6 +10,7 @@ SQLITE_FLAGS = -DSQLITE_THREADSAFE=0 -DSQLITE_OS_OTHER=1 -DSQLITE_TEMP_STORE=3 \
 COMMON_CFLAGS = -std=c11 -O2 -g -pthread -fno-omit-frame-pointer -Wall -Wextra -Werror \
                 -I$(VFS_DIR) -I$(SQLITE_DIR) -Isrc/sqlite_vfs
 VFS_SRCS = $(VFS_DIR)/vfs_client.c $(VFS_DIR)/vfs_hal.c $(VFS_DIR)/vfs_policy.c $(VFS_DIR)/vfs_fs.c
+VFS_HDRS = $(VFS_DIR)/vfs_client.h $(VFS_DIR)/vfs_hal.h $(VFS_DIR)/vfs_policy.h $(VFS_DIR)/vfs_fs.h
 WASM_EXPORTS = ["_vfs_init_arena","_vfs_fs_mount","_vfs_fs_unmount","_vfs_fs_stat","_streamdb_vfs_client_ctx_size","_streamdb_vfs_fs_struct_size","_streamdb_open","_streamdb_close","_streamdb_is_build_rotated","_streamdb_query_bin","_streamdb_free","_streamdb_last_error","_streamdb_last_errcode","_aligned_alloc","_malloc","_free"]
 
 all: server
@@ -25,12 +26,12 @@ $(BUILD_DIR)/sqlite3-tsan.o: $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/sqlite3.h
 	mkdir -p $(BUILD_DIR)
 	$(CC) -O1 -g -pthread -fno-omit-frame-pointer -fsanitize=thread $(SQLITE_FLAGS) -c $(SQLITE_DIR)/sqlite3.c -o $@
 
-$(BUILD_DIR)/stream_vfs_test_asan: src/sqlite_vfs/stream_vfs_test.c src/sqlite_vfs/stream_vfs.c src/sqlite_vfs/stream_vfs.h $(VFS_SRCS) $(BUILD_DIR)/sqlite3-asan.o
+$(BUILD_DIR)/stream_vfs_test_asan: src/sqlite_vfs/stream_vfs_test.c src/sqlite_vfs/stream_vfs.c src/sqlite_vfs/stream_vfs.h $(VFS_SRCS) $(VFS_HDRS) $(BUILD_DIR)/sqlite3-asan.o
 	$(CC) $(COMMON_CFLAGS) -fsanitize=address,undefined \
 	  src/sqlite_vfs/stream_vfs_test.c src/sqlite_vfs/stream_vfs.c $(VFS_SRCS) $(BUILD_DIR)/sqlite3-asan.o \
 	  -o $@ -lm
 
-$(BUILD_DIR)/stream_vfs_test_tsan: src/sqlite_vfs/stream_vfs_test.c src/sqlite_vfs/stream_vfs.c src/sqlite_vfs/stream_vfs.h $(VFS_SRCS) $(BUILD_DIR)/sqlite3-tsan.o
+$(BUILD_DIR)/stream_vfs_test_tsan: src/sqlite_vfs/stream_vfs_test.c src/sqlite_vfs/stream_vfs.c src/sqlite_vfs/stream_vfs.h $(VFS_SRCS) $(VFS_HDRS) $(BUILD_DIR)/sqlite3-tsan.o
 	$(CC) $(COMMON_CFLAGS) -fsanitize=thread \
 	  src/sqlite_vfs/stream_vfs_test.c src/sqlite_vfs/stream_vfs.c $(VFS_SRCS) $(BUILD_DIR)/sqlite3-tsan.o \
 	  -o $@ -lm
@@ -43,7 +44,7 @@ $(BUILD_DIR)/sqlite3-wasm.o: $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/sqlite3.h
 	mkdir -p $(BUILD_DIR)
 	$(EMCC) -O2 -pthread $(SQLITE_FLAGS) -c $(SQLITE_DIR)/sqlite3.c -o $@
 
-web/streamdb.js: src/sqlite_vfs/stream_vfs.c src/sqlite_vfs/stream_vfs.h $(VFS_SRCS) $(BUILD_DIR)/sqlite3-wasm.o
+web/streamdb.js: src/sqlite_vfs/stream_vfs.c src/sqlite_vfs/stream_vfs.h $(VFS_SRCS) $(VFS_HDRS) $(BUILD_DIR)/sqlite3-wasm.o
 	$(EMCC) -std=c11 -O2 -pthread -Wall -Wextra -Werror -Wno-pthreads-mem-growth \
 	  -I$(VFS_DIR) -I$(SQLITE_DIR) -Isrc/sqlite_vfs \
 	  -sIMPORTED_MEMORY=1 -sINITIAL_MEMORY=67108864 -sMAXIMUM_MEMORY=4294967296 -sALLOW_MEMORY_GROWTH=1 \
