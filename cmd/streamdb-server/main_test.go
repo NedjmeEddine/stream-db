@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -166,5 +171,256 @@ func TestStaticWebCOOPCOEPMimeSymlinksAndCatalog(t *testing.T) {
 	}
 	if got := respOpt.Header.Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Errorf("Access-Control-Allow-Origin = %q, want *", got)
+	}
+}
+
+type testBuildFixture struct {
+	dbDir        string
+	etagHex      string
+	manifestETag string
+	manifest     []byte
+	packFiles    []string
+	packData     [][]byte
+}
+
+func writeTestDBBuild(t *testing.T, dbDir string, totalBlocks uint32, packShift uint8, idBytes uint8, etag uint64, xorVal uint32) testBuildFixture {
+	t.Helper()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const blockShift = 16 // 64 KiB
+	const blockSize = 1 << blockShift
+	const topK = 2
+	archiveSize := uint64(totalBlocks) * uint64(blockSize)
+
+	manifestSize := 32 + int(totalBlocks)*topK*int(idBytes)
+	manifestBytes := make([]byte, manifestSize)
+	binary.LittleEndian.PutUint32(manifestBytes[0:4], 0x4D534656) // "VFSM"
+	binary.LittleEndian.PutUint16(manifestBytes[4:6], 1)
+	binary.LittleEndian.PutUint16(manifestBytes[6:8], topK)
+	binary.LittleEndian.PutUint64(manifestBytes[8:16], archiveSize)
+	binary.LittleEndian.PutUint64(manifestBytes[16:24], etag)
+	binary.LittleEndian.PutUint32(manifestBytes[24:28], totalBlocks)
+	manifestBytes[28] = blockShift
+	manifestBytes[29] = idBytes
+	manifestBytes[30] = packShift
+	manifestBytes[31] = 64
+
+	// Fill neighbor table with empty sentinels (0xFFFF / 0xFFFFFFFF)
+	for i := 32; i < len(manifestBytes); i++ {
+		manifestBytes[i] = 0xFF
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "manifest.bin"), manifestBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := fnv.New64a()
+	_, _ = h.Write(manifestBytes)
+	manifestETag := fmt.Sprintf("\"%016x\"", h.Sum64())
+
+	blocksPerPack := uint32(totalBlocks)
+	if packShift > 0 {
+		blocksPerPack = 1 << packShift
+	}
+	packCount := (totalBlocks + blocksPerPack - 1) / blocksPerPack
+	var packFiles []string
+	var packData [][]byte
+
+	for p := uint32(0); p < packCount; p++ {
+		startBlock := p * blocksPerPack
+		count := blocksPerPack
+		if startBlock+count > totalBlocks {
+			count = totalBlocks - startBlock
+		}
+		buf := make([]byte, int(count)*blockSize)
+		for off := 0; off < len(buf); off += 4 {
+			globalOff := uint32(int(startBlock)*blockSize + off)
+			binary.LittleEndian.PutUint32(buf[off:off+4], globalOff^xorVal)
+		}
+		name := fmt.Sprintf("pak_%016x_%04d.bin", etag, p)
+		if err := os.WriteFile(filepath.Join(dbDir, name), buf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		packFiles = append(packFiles, name)
+		packData = append(packData, buf)
+	}
+
+	return testBuildFixture{
+		dbDir:        dbDir,
+		etagHex:      fmt.Sprintf("%016x", etag),
+		manifestETag: manifestETag,
+		manifest:     manifestBytes,
+		packFiles:    packFiles,
+		packData:     packData,
+	}
+}
+
+func TestMultiDBManifestAndRangePacks(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+
+	// alpha: 4 blocks (256 KiB), packShift=1 -> 2 packs; beta: 2 blocks (128 KiB), packShift=0 -> 1 pack
+	alpha := writeTestDBBuild(t, filepath.Join(dataDir, "db", "alpha"), 4, 1, 2, 0x0102030405060708, 0x11111111)
+	beta := writeTestDBBuild(t, filepath.Join(dataDir, "db", "beta"), 2, 0, 2, 0xaabbccddeeff0011, 0x22222222)
+
+	srv := newServer(Config{DataDir: dataDir})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. Multi-DB manifests & headers
+	for _, tc := range []struct {
+		id  string
+		fix testBuildFixture
+	}{
+		{"alpha", alpha},
+		{"beta", beta},
+	} {
+		resp, err := client.Get(ts.URL + "/db/" + tc.id + "/manifest.bin")
+		if err != nil {
+			t.Fatalf("GET %s manifest failed: %v", tc.id, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s manifest status = %d, want 200", tc.id, resp.StatusCode)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s Cache-Control = %q, want no-cache", tc.id, cc)
+		}
+		if et := resp.Header.Get("ETag"); et != tc.fix.manifestETag {
+			t.Errorf("%s ETag = %q, want %q", tc.id, et, tc.fix.manifestETag)
+		}
+		if lm := resp.Header.Get("Last-Modified"); lm != "" {
+			t.Errorf("%s unexpected Last-Modified = %q", tc.id, lm)
+		}
+		if !bytes.Equal(got, tc.fix.manifest) {
+			t.Errorf("%s manifest body mismatch (len %d vs %d)", tc.id, len(got), len(tc.fix.manifest))
+		}
+	}
+
+	// 2. If-None-Match on manifest.bin -> 304 Not Modified without Last-Modified
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/db/alpha/manifest.bin", nil)
+	req304.Header.Set("If-None-Match", alpha.manifestETag)
+	resp304, err := client.Do(req304)
+	if err != nil {
+		t.Fatalf("manifest 304 request failed: %v", err)
+	}
+	resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Errorf("If-None-Match status = %d, want 304", resp304.StatusCode)
+	}
+	if lm := resp304.Header.Get("Last-Modified"); lm != "" {
+		t.Errorf("304 emitted Last-Modified = %q", lm)
+	}
+
+	// 3. HTTP 206 Partial Content on pack 0
+	req206, _ := http.NewRequest(http.MethodGet, ts.URL+"/db/alpha/"+alpha.packFiles[0], nil)
+	req206.Header.Set("Range", "bytes=0-1023")
+	resp206, err := client.Do(req206)
+	if err != nil {
+		t.Fatalf("Range pack 0 failed: %v", err)
+	}
+	slice0, _ := io.ReadAll(resp206.Body)
+	resp206.Body.Close()
+	if resp206.StatusCode != http.StatusPartialContent {
+		t.Fatalf("Range status = %d, want 206", resp206.StatusCode)
+	}
+	if got := resp206.Header.Get("Accept-Ranges"); got != "bytes" {
+		t.Errorf("Accept-Ranges = %q, want bytes", got)
+	}
+	if got := resp206.Header.Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Errorf("pack Cache-Control = %q, want immutable", got)
+	}
+	if !bytes.Equal(slice0, alpha.packData[0][0:1024]) {
+		t.Errorf("pack 0 slice mismatch")
+	}
+
+	// 4. Mismatched If-Range is stripped on pack 1 -> still 206 with exact bytes
+	reqIfRange, _ := http.NewRequest(http.MethodGet, ts.URL+"/db/alpha/"+alpha.packFiles[1], nil)
+	reqIfRange.Header.Set("Range", "bytes=4096-5119")
+	reqIfRange.Header.Set("If-Range", `"stale-etag"`)
+	respIfRange, err := client.Do(reqIfRange)
+	if err != nil {
+		t.Fatalf("If-Range request failed: %v", err)
+	}
+	slice1, _ := io.ReadAll(respIfRange.Body)
+	respIfRange.Body.Close()
+	if respIfRange.StatusCode != http.StatusPartialContent {
+		t.Fatalf("If-Range status = %d, want 206", respIfRange.StatusCode)
+	}
+	if !bytes.Equal(slice1, alpha.packData[1][4096:5120]) {
+		t.Errorf("pack 1 If-Range slice mismatch")
+	}
+
+	// 5. Out-of-bounds range -> 416
+	req416, _ := http.NewRequest(http.MethodGet, ts.URL+"/db/beta/"+beta.packFiles[0], nil)
+	req416.Header.Set("Range", "bytes=9999999-10000000")
+	resp416, err := client.Do(req416)
+	if err != nil {
+		t.Fatalf("416 request failed: %v", err)
+	}
+	resp416.Body.Close()
+	if resp416.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("OOB range status = %d, want 416", resp416.StatusCode)
+	}
+
+	// 6. Concurrent HTTP 206 reads across DBs under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			db := "alpha"
+			packName := alpha.packFiles[0]
+			want := alpha.packData[0]
+			if id%2 == 1 {
+				db = "beta"
+				packName = beta.packFiles[0]
+				want = beta.packData[0]
+			}
+			off := (id % 8) * 1024
+			req, _ := http.NewRequest(http.MethodGet, ts.URL+"/db/"+db+"/"+packName, nil)
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+511))
+			resp, rErr := client.Do(req)
+			if rErr != nil {
+				t.Errorf("concurrent GET failed: %v", rErr)
+				return
+			}
+			got, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusPartialContent {
+				t.Errorf("concurrent status = %d, want 206", resp.StatusCode)
+				return
+			}
+			if !bytes.Equal(got, want[off:off+512]) {
+				t.Errorf("concurrent slice mismatch for %s off=%d", db, off)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// 7. Unknown dbId / missing pack -> 404; invalid dbId -> 400
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/db/missing/manifest.bin", http.StatusNotFound},
+		{"/db/alpha/pak_0000000000000000_0000.bin", http.StatusNotFound},
+		{"/db/.hidden/manifest.bin", http.StatusBadRequest},
+		{"/db/bad$id/manifest.bin", http.StatusBadRequest},
+	} {
+		resp, err := client.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("GET %s status = %d, want %d", tc.path, resp.StatusCode, tc.want)
+		}
 	}
 }
