@@ -151,7 +151,7 @@ Every step follows **`RED (failing test) → GREEN (minimal code) → Verificati
 - **Step 0.1:** Update `PLAN.md`, `AGENTS.md`, `.gitignore`, `package.json`. Commit & push.
 - **Step 0.2:** Add SHA3-256 pinned `scripts/fetch_sqlite.sh`, `scripts/fetch_sqlite_test.sh`, and `make fetch-sqlite`; verify `externals/sqlite/VERSION.txt` & offline smoke test pass. Commit & push.
 
-### Milestone 1 — Multi-DB Go HTTP 206 Server *(Model: Muse Ember 1.1)*
+### Milestone 1 — Multi-DB Go HTTP 206 Server 
 - **Step 1.1 (RED):** Write `cmd/streamdb-server/main_test.go` covering COOP/COEP + MIME types, `/catalog.json`, `/db/{dbId}/manifest.bin`, `/db/{dbId}/pak_*.bin` (flat alongside `manifest.bin`, Range 206, `If-Range` stripping, 416), path traversal rejection, and `POST /db/{dbId}/telemetry/transitions` (`507` cap, rate limit, no per-request `fsync`). Verify `go test -count=1 -v -race ./...` fails.
 - **Step 1.2 (GREEN):** Implement `cmd/streamdb-server/main.go` and wire `make server`. Verify `go test -count=1 -v -race ./...` and `make server` pass. Commit & push.
 
