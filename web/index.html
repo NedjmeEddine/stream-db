@@ -221,6 +221,15 @@
         resultsEl.appendChild(span);
         return;
       }
+      const MAX_DISPLAY_ROWS = 500;
+      const limit = Math.min(res.rows.length, MAX_DISPLAY_ROWS);
+      if (res.rows.length > MAX_DISPLAY_ROWS) {
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.style.marginBottom = '6px';
+        note.textContent = `Showing first ${MAX_DISPLAY_ROWS} of ${res.rows.length} rows.`;
+        resultsEl.appendChild(note);
+      }
       const table = document.createElement('table');
       const thead = document.createElement('thead');
       const headRow = document.createElement('tr');
@@ -233,9 +242,9 @@
       table.appendChild(thead);
 
       const tbody = document.createElement('tbody');
-      for (const row of res.rows) {
+      for (let i = 0; i < limit; i++) {
         const tr = document.createElement('tr');
-        for (const cell of row) {
+        for (const cell of res.rows[i]) {
           const td = document.createElement('td');
           td.textContent = formatCell(cell);
           tr.appendChild(td);
@@ -309,6 +318,7 @@
       if (currentDb) {
         const prev = currentDb;
         currentDb = null;
+        window.__streamdb = null;
         await prev.close().catch(() => {});
       }
       if (epoch !== opEpoch) return;
@@ -320,7 +330,7 @@
           dbId,
           dbPath,
           onBuildRotated: () => {
-            rotationBanner.classList.add('visible');
+            if (epoch === opEpoch) rotationBanner.classList.add('visible');
           },
         });
         if (epoch !== opEpoch) {
@@ -333,30 +343,34 @@
         runBtn.disabled = false;
         await refreshStats(db);
       } catch (err) {
+        if (epoch !== opEpoch) return;
         dbStatus.textContent = `Open failed`;
         showError(`${err.code || err.name}: ${err.message}`);
       }
     }
 
     async function runQuery() {
-      if (!currentDb) return;
+      const db = currentDb;
+      if (!db) return;
       showError('');
       const sql = sqlInput.value.trim();
       if (!sql) return;
       const t0 = performance.now();
       runBtn.disabled = true;
       try {
-        const res = await currentDb.query(sql);
+        const res = await db.query(sql);
+        if (db !== currentDb) return;
         const ms = (performance.now() - t0).toFixed(1);
         queryMeta.textContent = `${res.rowCount} row(s) in ${ms} ms`;
         renderResults(res);
-        await refreshStats(currentDb);
+        await refreshStats(db);
       } catch (err) {
+        if (db !== currentDb) return;
         queryMeta.textContent = '';
         showError(`${err.code || err.name}: ${err.message}`);
-        await refreshStats(currentDb);
+        await refreshStats(db);
       } finally {
-        if (currentDb) runBtn.disabled = false;
+        if (db === currentDb) runBtn.disabled = false;
       }
     }
 

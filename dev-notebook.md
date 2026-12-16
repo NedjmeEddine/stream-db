@@ -55,6 +55,14 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 | **WASM32 `size_t` wrap & signed ptr** *(`ponytail-review` #3, #5)* | `maxResultBytes > 0xFFFFFFFF` wrapped modulo $2^{32}$ (`4 GiB` → `0` unlimited); `_streamdb_last_error` returns unwrapped signed WASM `i32`. | Bounded `maxResultBytes` to `0..0xFFFFFFFF` in `StreamDB.open` and coerced `ptr >>> 0` in `readCString`. | Always validate JS numbers against 32-bit unsigned limits (`0xFFFFFFFF`) and coerce raw WASM pointers with `>>> 0`. |
 | **Memory cap & path consistency** *(`ponytail-review` #4, #6, #7)* | Tight `maxMemoryMB` raised `maximumPages` instead of shrinking the L1 pool; leading `'/'` in `dbPath` broke `_vfs_fs_stat`; telemetry `fetch` was deferred one microtask. | Sent `RETRY_SMALLER_POOL` when `requestedPages < initialPages`, stripped leading `'/'` before `_vfs_fs_stat`, and invoked telemetry `fetchImpl` synchronously. | Honor lower resource caps by shrinking allocations rather than clamping upward; normalize paths at one boundary; start `keepalive` fetches synchronously. |
 
+### Milestones 5–6 — Sample DB, Playground, E2E & Geometry (`349eb99` → review fixes)
+
+| Category | What went wrong | Fix applied | Reusable rule for future work |
+|---|---|---|---|
+| **UI switch race & DOM cap** *(`ponytail-review` #1, #3)* | Switching DB mid-query rejected the old query with `DB_CLOSED` and flashed an error on the new DB; unbounded `LIMIT`-less queries rendered unlimited `<tr>` rows. | Captured `db = currentDb` in `runQuery()`, ignored stale callbacks/errors, cleared `window.__streamdb` on close, and capped table rendering at 500 rows. | Guard every async UI callback against active-handle identity changes and cap synchronous DOM table rendering. |
+| **Vacuous upper-bound check** *(`ponytail-review` #2)* | `coldNet.packBytes / totalDbBytes < 0.10` would pass even if `packBytes === 0` (blind network listener). | Asserted `coldNet.packBytes > 0` and exact equality with `coldPoint.stats.bytesTransferred`. | Pair `< X%` upper-bound budget checks with `> 0` lower bounds so broken measurement listeners cannot pass silently. |
+| **Harness duplication & leaks** *(`ponytail-review` #4, #5)* | `startServer`/`resolveChromeExecutable` were duplicated between `e2e.test.mjs` and `bench_geometry.mjs`, startup failures ran outside `try/finally`, and `totalMs` was unused. | Extracted [scripts/e2e_harness.mjs](file:///home/nedjmo/stream-db/scripts/e2e_harness.mjs), moved `mkdtempSync` before `try/finally` cleanup, and removed unused `totalMs`. | Put temp-dir/process acquisition inside the cleanup `try/finally` block and share E2E/benchmark harnesses. |
+
 ---
 
 ## 3. Pre-Code Edge-Case Checklist (Upcoming Milestones)

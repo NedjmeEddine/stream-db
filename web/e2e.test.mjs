@@ -1,91 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { resolveChromeExecutable, startServer } from '../scripts/e2e_harness.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-
-function resolveChromeExecutable() {
-    if (process.env.PLAYWRIGHT_CHROME_PATH && fs.existsSync(process.env.PLAYWRIGHT_CHROME_PATH)) {
-        return process.env.PLAYWRIGHT_CHROME_PATH;
-    }
-    const pwDefault = chromium.executablePath();
-    if (fs.existsSync(pwDefault)) return pwDefault;
-
-    const cacheDir = path.join(os.homedir(), '.cache', 'ms-playwright');
-    if (fs.existsSync(cacheDir)) {
-        const candidates = fs
-            .readdirSync(cacheDir)
-            .filter((d) => d.startsWith('chromium-'))
-            .sort()
-            .reverse();
-        for (const dir of candidates) {
-            const p = path.join(cacheDir, dir, 'chrome-linux64', 'chrome');
-            if (fs.existsSync(p)) return p;
-        }
-    }
-    throw new Error('Could not find Playwright Chromium executable');
-}
-
-async function startServer(dataDir, transitionsDir, webDir) {
-    const serverBin = path.join(rootDir, 'bin', 'streamdb-server');
-    if (!fs.existsSync(serverBin)) {
-        throw new Error(`Missing ${serverBin}; run "make server" first`);
-    }
-    const proc = spawn(
-        serverBin,
-        [
-            '-addr', '127.0.0.1:0',
-            '-data-dir', dataDir,
-            '-transitions-dir', transitionsDir,
-            '-web-dir', webDir,
-        ],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-
-    const addr = await new Promise((resolve, reject) => {
-        let stderr = '';
-        let buf = '';
-        const timer = setTimeout(() => {
-            reject(new Error(`streamdb-server startup timeout; stderr=${stderr}`));
-        }, 10000);
-
-        proc.stdout.on('data', (chunk) => {
-            buf += chunk.toString('utf8');
-            const m = buf.match(/listening on (127\.0\.0\.1:\d+)/);
-            if (m) {
-                clearTimeout(timer);
-                resolve(m[1]);
-            }
-        });
-        proc.stderr.on('data', (chunk) => {
-            stderr += chunk.toString('utf8');
-        });
-        proc.on('exit', (code) => {
-            clearTimeout(timer);
-            reject(new Error(`streamdb-server exited early with ${code}; stderr=${stderr}`));
-        });
-    });
-
-    return {
-        baseUrl: `http://${addr}`,
-        stop: async () => {
-            if (proc.exitCode !== null) return;
-            proc.kill('SIGTERM');
-            await new Promise((resolve) => {
-                proc.once('exit', resolve);
-                setTimeout(() => {
-                    try { proc.kill('SIGKILL'); } catch {}
-                    resolve();
-                }, 3000);
-            });
-        },
-    };
-}
 
 async function launchPersistent(chromePath, userDataDir) {
     return chromium.launchPersistentContext(userDataDir, {
@@ -125,24 +47,25 @@ function attachNetworkTracker(page) {
 async function run() {
     const chromePath = resolveChromeExecutable();
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'streamdb-e2e-'));
-    const transDir = path.join(tmpRoot, 'transitions');
-    const profile1 = path.join(tmpRoot, 'profile1');
-    const profile2 = path.join(tmpRoot, 'profile2');
-    fs.mkdirSync(transDir, { recursive: true });
-    fs.mkdirSync(profile1, { recursive: true });
-    fs.mkdirSync(profile2, { recursive: true });
-
-    const server = await startServer(
-        path.join(rootDir, 'data'),
-        transDir,
-        path.join(rootDir, 'web'),
-    );
-
     const consoleErrors = [];
-    let ctx1;
-    let ctx2;
+    let server = null;
+    let ctx1 = null;
+    let ctx2 = null;
 
     try {
+        const transDir = path.join(tmpRoot, 'transitions');
+        const profile1 = path.join(tmpRoot, 'profile1');
+        const profile2 = path.join(tmpRoot, 'profile2');
+        fs.mkdirSync(transDir, { recursive: true });
+        fs.mkdirSync(profile1, { recursive: true });
+        fs.mkdirSync(profile2, { recursive: true });
+
+        server = await startServer(
+            rootDir,
+            path.join(rootDir, 'data'),
+            transDir,
+            path.join(rootDir, 'web'),
+        );
         // 1-5: Isolation, SQL correctness, <10% cold point lookup, warm OPFS reload, multi-DB switch
         ctx1 = await launchPersistent(chromePath, profile1);
         const page = await ctx1.newPage();
@@ -188,6 +111,8 @@ async function run() {
             ratio < 0.10,
             `cold point lookup exceeded 10%: ${coldPoint.stats.bytesTransferred} / ${coldPoint.stats.totalDbBytes} (${(ratio * 100).toFixed(2)}%)`,
         );
+        assert.ok(coldNet.packBytes > 0, 'Playwright network listener must observe cold pack traffic');
+        assert.equal(coldNet.packBytes, coldPoint.stats.bytesTransferred, 'wire pack bytes must match Worker B stats');
         const netRatio = coldNet.packBytes / coldPoint.stats.totalDbBytes;
         assert.ok(
             netRatio < 0.10,
@@ -262,13 +187,36 @@ async function run() {
         assert.equal(warmNet.packResponses, 0, `expected 0 wire pack responses on reload, got ${warmNet.packResponses}`);
         console.log(`[PASS] AC-6.2 warm reload: l2OpfsHits=${warmStats.l2OpfsHits}, 0 pack HTTP 206 requests`);
 
-        // 5. Multi-DB OPFS isolation: demo -> secondary -> demo (0 pack requests on reopen)
+        // 5. Multi-DB OPFS isolation: mid-query switch (demo -> secondary -> demo, 0 pack requests on reopen)
+        // Wait: trigger a query right before switching to verify stale DB_CLOSED suppression in UI,
+        // and verify 500-row UI render cap cleanly beforehand on products.
+        await page.fill('#sql-input', 'SELECT id, sku FROM products ORDER BY id LIMIT 600');
+        await page.click('#run-btn');
+        await page.waitForFunction(
+            () => document.getElementById('query-meta').textContent.includes('600 row(s)'),
+            null,
+            { timeout: 20000 },
+        );
+        const capInfo = await page.evaluate(() => ({
+            renderedRows: document.querySelectorAll('#results tbody tr').length,
+            note: document.getElementById('results').firstElementChild?.textContent || '',
+        }));
+        assert.equal(capInfo.renderedRows, 500);
+        assert.ok(capInfo.note.includes('Showing first 500 of 600 rows'), capInfo.note);
+
+        // Kick off a slow scan and switch DB before it resolves so DB_CLOSED would fire without guard
+        await page.fill('#sql-input', "SELECT COUNT(*) FROM events WHERE payload LIKE '%region%'");
+        await page.click('#run-btn');
         await page.selectOption('#db-select', 'secondary');
         await page.waitForFunction(
             () => document.getElementById('db-status').textContent === 'Connected: secondary',
             null,
             { timeout: 20000 },
         );
+        const errVisibleAfterSwitch = await page.evaluate(
+            () => document.getElementById('error-box').classList.contains('visible'),
+        );
+        assert.equal(errVisibleAfterSwitch, false, 'switching DB mid-query must not flash DB_CLOSED error');
         const secCheck = await page.evaluate(() => window.__streamdb.query("SELECT tag, body FROM notes WHERE tag = 'secondary-check'"));
         assert.deepEqual(secCheck.rows, [['secondary-check', 'isolated-opfs-ok']]);
 
@@ -334,7 +282,7 @@ async function run() {
     } finally {
         if (ctx1) await ctx1.close().catch(() => {});
         if (ctx2) await ctx2.close().catch(() => {});
-        await server.stop();
+        if (server) await server.stop().catch(() => {});
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 }
