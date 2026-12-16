@@ -266,6 +266,36 @@ test('db.close rejects active and queued queries immediately with DatabaseClosed
     assert.equal(workers.workerB.terminated, true);
 });
 
+test('db.close suppresses late BUILD_ROTATED callbacks arriving during shutdown flush window', async () => {
+    let workers;
+    const rotatedCallbacks = [];
+    const db = await StreamDB.open({
+        dbId: 'demo',
+        closeTimeoutMs: 200,
+        onBuildRotated: (err) => rotatedCallbacks.push(err),
+        _workerFactory: makeFactory((w) => {
+            workers = w;
+            wireAutoBoot(w);
+            const origB = w.workerB.onSend;
+            w.workerB.onSend = (msg) => {
+                if (msg.type === 'CLOSE') {
+                    // Simulate 409 telemetry rotation arriving before TELEM_FLUSHED
+                    queueMicrotask(() => {
+                        w.workerB.emit('message', { type: 'BUILD_ROTATED', reason: '409 from telemetry' });
+                        w.workerA.emit('message', { type: 'BUILD_ROTATED', reason: 'late worker A rotation' });
+                        w.workerB.emit('message', { type: 'TELEM_FLUSHED' });
+                    });
+                    return;
+                }
+                origB(msg);
+            };
+        }),
+    });
+
+    await db.close();
+    assert.equal(rotatedCallbacks.length, 0);
+});
+
 test('Build Rotation rejects in-flight and queued queries with BuildRotatedError and fires onBuildRotated once', async () => {
     let workers;
     const rotatedCallbacks = [];

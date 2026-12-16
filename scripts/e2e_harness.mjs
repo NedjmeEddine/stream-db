@@ -41,6 +41,7 @@ export async function startServer(rootDir, dataDir, transitionsDir, webDir) {
         let stderr = '';
         let buf = '';
         const timer = setTimeout(() => {
+            try { proc.kill('SIGKILL'); } catch {}
             reject(new Error(`streamdb-server startup timeout; stderr=${stderr}`));
         }, 10000);
 

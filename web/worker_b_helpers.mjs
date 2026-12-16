@@ -77,7 +77,12 @@ export function createStreamDbFetch({ fetchImpl = fetch, baseUrl, telemetryUrl, 
             ok: resp.ok,
             headers: resp.headers,
             async arrayBuffer() {
-                const buf = await resp.arrayBuffer();
+                let buf;
+                try {
+                    buf = await resp.arrayBuffer();
+                } catch {
+                    return new ArrayBuffer(0);
+                }
                 if (!counted) {
                     counted = true;
                     stats.bytesTransferred += buf.byteLength;

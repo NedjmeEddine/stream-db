@@ -63,6 +63,7 @@ export class StreamDB {
         this._onWorkerAMessage = (e) => this._handleWorkerAMessage(e.data || {});
         this._onWorkerBMessage = (e) => this._handleWorkerBMessage(e.data || {});
         this._onWorkerError = (e) => {
+            if (this._closed) return;
             this._handleFatal((e && e.message) ? e.message : 'worker crashed');
         };
 
@@ -269,6 +270,7 @@ export class StreamDB {
     }
 
     _handleWorkerAMessage(msg) {
+        if (this._closed) return;
         if (msg.type === 'BUILD_ROTATED') {
             this._handleBuildRotated(msg.reason);
             return;
@@ -299,6 +301,7 @@ export class StreamDB {
     }
 
     _handleWorkerBMessage(msg) {
+        if (this._closed) return;
         if (msg.type === 'BUILD_ROTATED') {
             this._handleBuildRotated(msg.reason);
             return;

@@ -82,6 +82,25 @@ test('createStreamDbFetch rewrites pack URLs and counts bytes without pre-consum
     assert.equal(resp404.status, 404);
     assert.equal(stats.packRequests, 1);
     assert.equal(stats.bytesTransferred, 8);
+
+    // Mid-body network drop on 206 returns empty ArrayBuffer without throwing or counting bytes
+    const dropFetch = createStreamDbFetch({
+        fetchImpl: async () => ({
+            status: 206,
+            ok: true,
+            async arrayBuffer() {
+                throw new TypeError('network connection lost');
+            },
+        }),
+        baseUrl: 'https://cdn.example.com/demo',
+        telemetryUrl: undefined,
+        stats,
+    });
+    const dropResp = await dropFetch('/packs/pak_0123456789abcdef_0000.bin', {});
+    const dropBuf = await dropResp.arrayBuffer();
+    assert.equal(dropBuf.byteLength, 0);
+    assert.equal(stats.packRequests, 1);
+    assert.equal(stats.bytesTransferred, 8);
 });
 
 test('createStreamDbFetch handles telemetry rewrite, 404/405 -> 507 suppression, 409 passthrough, and disabled mode', async () => {

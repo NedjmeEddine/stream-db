@@ -242,6 +242,22 @@ async function run() {
         assert.equal(switchNet.packResponses, 0, `reopening demo after secondary hit network packs: ${switchNet.packResponses}`);
         await page.evaluate(() => window.__streamdb.close());
         console.log(`[PASS] AC-6.2 multi-DB OPFS isolation (demo -> secondary -> demo): l2OpfsHits=${switchStats.l2OpfsHits}, 0 pack fetches`);
+
+        // 5b. Low-RAM pool shrink (maxMemoryMB=100 triggers 64 -> 32 MB RETRY_SMALLER_POOL) works end-to-end in WASM
+        const shrunkCheck = await page.evaluate(async () => {
+            const { StreamDB } = await import('/streamdb_client.mjs');
+            const db = await StreamDB.open({ dbId: 'demo', maxMemoryMB: 100 });
+            try {
+                const res = await db.query('SELECT sku FROM products WHERE id = 4242');
+                const stats = await db.getStats();
+                return { sku: res.rows[0][0], effectivePoolMB: stats.effectivePoolMB };
+            } finally {
+                await db.close();
+            }
+        });
+        assert.equal(shrunkCheck.sku, 'SKU-004242');
+        assert.equal(shrunkCheck.effectivePoolMB, 32);
+        console.log('[PASS] RETRY_SMALLER_POOL (maxMemoryMB=100 -> 32 MB pool) end-to-end query');
         await ctx1.close();
         ctx1 = null;
 

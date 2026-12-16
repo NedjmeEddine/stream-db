@@ -315,7 +315,16 @@ func openTransitionLog(dir string, h manifestHeader) (*os.File, int64, error) {
 		_ = f.Close()
 		return nil, 0, errors.New("telemetry: transitions log header mismatch")
 	}
-	return f, st.Size(), nil
+	recSize := int64(h.neighborIDBytes) * 2
+	size := st.Size()
+	if rem := (size - transitionHeaderSize) % recSize; rem != 0 {
+		size -= rem
+		if err := f.Truncate(size); err != nil {
+			_ = f.Close()
+			return nil, 0, err
+		}
+	}
+	return f, size, nil
 }
 
 func (s *Server) loadDBSnapshot(dbID string) (*dbSnapshot, error) {
@@ -712,7 +721,10 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request, dbID st
 		return
 	}
 
-	if _, err := snap.logFile.Write(validBuf); err != nil {
+	if n, err := snap.logFile.Write(validBuf); err != nil {
+		if n > 0 {
+			_ = snap.logFile.Truncate(snap.logSize)
+		}
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}

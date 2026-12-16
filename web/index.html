@@ -307,7 +307,7 @@
       } catch {}
     }
 
-    async function openDatabase(dbId, dbPath = 'db.sqlite') {
+    async function openDatabase(dbId, dbPath = 'db.sqlite', baseUrl = undefined) {
       const epoch = ++opEpoch;
       runBtn.disabled = true;
       rotationBanner.classList.remove('visible');
@@ -328,6 +328,7 @@
       try {
         const db = await StreamDB.open({
           dbId,
+          baseUrl,
           dbPath,
           onBuildRotated: () => {
             if (epoch === opEpoch) rotationBanner.classList.add('visible');
@@ -351,7 +352,7 @@
 
     async function runQuery() {
       const db = currentDb;
-      if (!db) return;
+      if (!db || runBtn.disabled) return;
       showError('');
       const sql = sqlInput.value.trim();
       if (!sql) return;
@@ -393,20 +394,23 @@
         dbSelect.appendChild(opt);
       }
 
+      const baseUrlOf = (entry) =>
+        entry?.baseUrl || (typeof entry?.manifestUrl === 'string' ? entry.manifestUrl.replace(/\/manifest\.bin$/, '') : undefined);
+
       const first = catalogEntries[0];
       if (first) {
-        await openDatabase(first.id, first.dbPath || 'db.sqlite');
+        await openDatabase(first.id, first.dbPath || 'db.sqlite', baseUrlOf(first));
       }
     }
 
-    dbSelect.addEventListener('change', () => {
+    function openSelectedEntry() {
       const entry = catalogEntries.find((d) => d.id === dbSelect.value);
-      openDatabase(dbSelect.value, entry?.dbPath || 'db.sqlite');
-    });
-    reloadBtn.addEventListener('click', () => {
-      const entry = catalogEntries.find((d) => d.id === dbSelect.value);
-      openDatabase(dbSelect.value, entry?.dbPath || 'db.sqlite');
-    });
+      const baseUrl = entry?.baseUrl || (typeof entry?.manifestUrl === 'string' ? entry.manifestUrl.replace(/\/manifest\.bin$/, '') : undefined);
+      openDatabase(dbSelect.value, entry?.dbPath || 'db.sqlite', baseUrl);
+    }
+
+    dbSelect.addEventListener('change', openSelectedEntry);
+    reloadBtn.addEventListener('click', openSelectedEntry);
     runBtn.addEventListener('click', runQuery);
     sqlInput.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {

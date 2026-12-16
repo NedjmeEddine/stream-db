@@ -608,6 +608,58 @@ func TestPerDBTelemetryValidationCapAndRateLimit(t *testing.T) {
 	}
 }
 
+func TestTransitionLogTruncatesUnalignedTailOnReopen(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	transDir := filepath.Join(tmpDir, "transitions")
+
+	etag := uint64(0x123456789abcdef0)
+	db := writeTestDBBuild(t, filepath.Join(dataDir, "db", "taildb"), 4, 0, 4, etag, 0)
+
+	// Pre-populate valid 16B header + 1 valid 8B record + 5 corrupt trailing bytes (29B total).
+	var hdr [16]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], transitionLogMagic)
+	hdr[4] = transitionLogVersion
+	hdr[5] = 4
+	binary.LittleEndian.PutUint64(hdr[8:16], etag)
+	rec1 := encodeTransitionRec(4, 0, 1)
+	rec2 := encodeTransitionRec(4, 1, 2)
+
+	initial := append(append([]byte{}, hdr[:]...), rec1...)
+	initial = append(initial, 0xDE, 0xAD, 0xBE, 0xEF, 0x99)
+
+	logPath := filepath.Join(transDir, "taildb", fmt.Sprintf("transitions_%s.log", db.etagHex))
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, initial, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newServer(Config{DataDir: dataDir, TransitionsDir: transDir})
+	req := httptest.NewRequest(http.MethodPost, "/db/taildb/telemetry/transitions?build="+db.etagHex, bytes.NewReader(rec2))
+	req.RemoteAddr = "10.3.0.1:1234"
+	rw := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rw, req)
+	if rw.Code != http.StatusAccepted {
+		t.Fatalf("POST status = %d, want 202", rw.Code)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 16+8+8 {
+		t.Fatalf("reopened log len = %d, want 32", len(got))
+	}
+	if !bytes.Equal(got[16:24], rec1) || !bytes.Equal(got[24:32], rec2) {
+		t.Fatalf("records misaligned after tail truncation: %x", got[16:])
+	}
+}
+
 func TestCorruptTelemetryLogDoesNotBreakReadsAndRateLimiterCapsEntries(t *testing.T) {
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
