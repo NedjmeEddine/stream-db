@@ -165,4 +165,12 @@ test('decodeQueryResult handles zero rows and rejects truncated buffers', () => 
 
     assert.throws(() => decodeQueryResult(new Uint8Array(4)));
     assert.throws(() => decodeQueryResult(emptyWire.subarray(0, emptyWire.length - 1)));
+
+    // Corrupt 8-byte headers with inflated counts must fail upfront without giant allocations
+    const hugeRows = new Uint8Array([0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+    const zeroColsWithRows = new Uint8Array([0, 0, 0, 0, 10, 0, 0, 0]);
+    const hugeCols = new Uint8Array([0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0]);
+    assert.throws(() => decodeQueryResult(hugeRows), /truncated/);
+    assert.throws(() => decodeQueryResult(zeroColsWithRows), /truncated/);
+    assert.throws(() => decodeQueryResult(hugeCols), /truncated/);
 });

@@ -38,6 +38,14 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 | **Sticky latch gap** *(`ponytail-review` #2)* | `stream_xRead` checked `backend_is_rotated` but not `g_state.build_rotated`, allowing follow-up reads when `is_rotated_fn` is `NULL` after a `-2` error. | Check `g_state.build_rotated || backend_is_rotated(&g_state)` at the top of `stream_xRead` and test follow-up reads. | When latching a sticky error state, check the local latch on every entry point—never rely solely on the peer callback. |
 | **Missing cleanup test** *(`ponytail-review` #3)* | `streamdb_open` failure cleanup (`if (db) sqlite3_close(db)`) was never exercised in tests. | Added `streamdb_open(&fs, "missing.sqlite", &db)` check under ASan/TSan. | Always exercise error-cleanup paths that close/free partially initialized handles under ASan. |
 
+### Milestone 3 — Binary Query & Bind Boundary (`stream_vfs.c`, `web/query_codec.mjs`, `afb3481` → `fdc903e` + review fixes)
+
+| Category | What went wrong | Fix applied | Reusable rule for future work |
+|---|---|---|---|
+| **Parser bypass & UB** *(`ponytail-review` #1)* | Single second `sqlite3_prepare_v2(db, tail, ...)` stopped at the first `;`, so `"SELECT 1;; SELECT 2;"` bypassed multi-statement rejection; also called `sqlite3_finalize(stmt2)` before checking `stmt2 != NULL`. | Loop `while (tail && *tail != '\0')` advancing `tail = next_tail`, and check `stmt2 != NULL` before calling `sqlite3_finalize(stmt2)`. | Never assume a single parser pass skips empty delimiters (`;;`); never compare a pointer after freeing it. |
+| **Header OOM DoS** *(`ponytail-review` #2)* | `decodeQueryResult` called `new Array(colCount)` and `new Array(rowCount)` before validating `bytes.length`, allowing corrupt 8-byte headers to OOM or return fake empty rows (`colCount = 0, rowCount > 0`). | Added upfront length checks (`colCount * 4` and `rowCount * colCount` vs remaining bytes) and inflated-count tests. | Always validate wire-header counts against remaining buffer length before allocating arrays/buffers. |
+| **Missing cleanup tests** *(`ponytail-review` #3)* | `streamdb_query_bin` had no tests for empty/comment-only SQL, `;;` multi-statement, or mid-step Build Rotation buffer cleanup. | Added all three assertions under ASan/TSan in `test_query_bin_roundtrip_and_errors`. | Exercise every early-return and mid-loop failure branch of a C serializer under ASan. |
+
 ---
 
 ## 3. Pre-Code Edge-Case Checklist (Upcoming Milestones)
@@ -51,10 +59,10 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 - [x] Verify native tests under both `-fsanitize=address,undefined` and `-fsanitize=thread` (including cold/concurrent arena miss-fill + mid-query build rotation).
 
 ### Milestone 3 — Binary Query & Bind Boundary (`stream_vfs.c`, `web/query_codec.mjs`)
-- [ ] Reject multi-statement SQL explicitly (check `pzTail` after `sqlite3_prepare_v2`).
-- [ ] Check every `malloc`/`realloc` for `NULL`, free partial buffers, and return `SQLITE_NOMEM` leaving `sqlite3*` healthy for subsequent queries.
-- [ ] Use `memcpy` for little-endian scalar writes (no unaligned pointer casts); round-trip `NULL`, unsafe `INT64` (`BigInt`), `FLOAT64`, UTF-8 `TEXT`, and `0x00..0xFF` `BLOB`.
-- [ ] Always free the C result buffer inside JS `try / finally` even if decoding throws.
+- [x] Reject multi-statement SQL explicitly (loop `sqlite3_prepare_v2` over `pzTail` so `;;` cannot bypass).
+- [x] Check every `malloc`/`realloc` for `NULL`, free partial buffers, and return `SQLITE_NOMEM` leaving `sqlite3*` healthy for subsequent queries.
+- [x] Use `memcpy` / byte-shift LE helpers (no unaligned pointer casts); round-trip `NULL`, unsafe `INT64` (`BigInt`), `FLOAT64`, UTF-8 `TEXT` (`SharedArrayBuffer`-safe), and `0x00..0xFF` `BLOB`.
+- [ ] Always free the C result buffer inside JS `try / finally` even if decoding throws *(enforced in `web/worker_a.js`, Milestone 4.3)*.
 
 ### Milestone 4 — Single-WASM Build, Worker A/B & SDK (`Makefile`, `web/`)
 - [ ] Main thread (`streamdb_client.mjs`) never touches `SharedArrayBuffer`, `wasmMemory.buffer`, or `Atomics.wait()`.

@@ -102,6 +102,10 @@ export function decodeQueryResult(bytes) {
     const rowCount = dv.getUint32(4, true);
     let off = 8;
 
+    if (colCount * 4 > bytes.length - off) {
+        throw new Error('truncated query result payload');
+    }
+
     const columns = new Array(colCount);
     for (let c = 0; c < colCount; c++) {
         requireBytes(off, 4);
@@ -110,6 +114,10 @@ export function decodeQueryResult(bytes) {
         requireBytes(off, nlen);
         columns[c] = decodeUtf8(off, off + nlen);
         off += nlen;
+    }
+
+    if (rowCount > 0 && (colCount === 0 || rowCount * colCount > bytes.length - off)) {
+        throw new Error('truncated query result payload');
     }
 
     const rows = new Array(rowCount);

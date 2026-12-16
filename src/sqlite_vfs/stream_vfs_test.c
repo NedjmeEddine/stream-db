@@ -782,11 +782,20 @@ static void test_query_bin_roundtrip_and_errors(void) {
     streamdb_free(out);
     out = NULL;
 
-    /* 3. Multi-statement rejection & trailing syntax error */
+    /* 3. Empty SQL, multi-statement (including ';;'), & trailing syntax error */
+    rc = streamdb_query_bin(db, "", NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_MISUSE && out == NULL && out_len == 0);
+
+    rc = streamdb_query_bin(db, "   -- only a comment\n", NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_MISUSE && out == NULL && out_len == 0);
+
     rc = streamdb_query_bin(db, "SELECT 1; SELECT 2;", NULL, 0, 0, &out, &out_len);
     assert(rc != SQLITE_OK && out == NULL && out_len == 0);
     assert(streamdb_last_errcode(db) != SQLITE_OK);
     assert(strlen(streamdb_last_error(db)) > 0);
+
+    rc = streamdb_query_bin(db, "SELECT 1;; SELECT 2;", NULL, 0, 0, &out, &out_len);
+    assert(rc == SQLITE_MISUSE && out == NULL && out_len == 0);
 
     rc = streamdb_query_bin(db, "SELECT 1; SYNTAX BROKEN", NULL, 0, 0, &out, &out_len);
     assert(rc != SQLITE_OK && out == NULL && out_len == 0);
@@ -822,6 +831,16 @@ static void test_query_bin_roundtrip_and_errors(void) {
     assert(rc == SQLITE_OK && out != NULL);
     assert(read_le32(out + 0) == 1 && read_le32(out + 4) == 1);
     streamdb_free(out);
+    out = NULL;
+
+    /* 8. Mid-query Build Rotation inside streamdb_query_bin frees partial buffer cleanly */
+    sqlite3* db2 = NULL;
+    assert(sqlite3_open_v2("db.sqlite", &db2, SQLITE_OPEN_READONLY, STREAMDB_VFS_NAME) == SQLITE_OK);
+    store.force_err = MOCK_ERR_BUILD_ROTATED;
+    rc = streamdb_query_bin(db2, "SELECT id, s FROM t;", NULL, 0, 0, &out, &out_len);
+    assert((rc & 0xFF) == SQLITE_IOERR && out == NULL && out_len == 0);
+    assert(streamdb_is_build_rotated() == 1);
+    assert(streamdb_close(db2) == SQLITE_OK);
 
     assert(streamdb_close(db) == SQLITE_OK);
     free(db_bytes);

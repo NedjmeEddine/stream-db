@@ -698,18 +698,22 @@ int streamdb_query_bin(sqlite3* db,
         return set_custom_error(SQLITE_MISUSE, "empty SQL statement");
     }
 
-    if (tail && *tail != '\0') {
+    while (tail && *tail != '\0') {
         sqlite3_stmt* stmt2 = NULL;
-        int rc2 = sqlite3_prepare_v2(db, tail, -1, &stmt2, NULL);
-        if (stmt2) sqlite3_finalize(stmt2);
+        const char* next_tail = NULL;
+        int rc2 = sqlite3_prepare_v2(db, tail, -1, &stmt2, &next_tail);
         if (rc2 != SQLITE_OK) {
+            if (stmt2) sqlite3_finalize(stmt2);
             sqlite3_finalize(stmt);
             return set_sqlite_error(db, rc2);
         }
         if (stmt2 != NULL) {
+            sqlite3_finalize(stmt2);
             sqlite3_finalize(stmt);
             return set_custom_error(SQLITE_MISUSE, "multi-statement SQL is not supported");
         }
+        if (!next_tail || next_tail == tail) break;
+        tail = next_tail;
     }
 
     rc = bind_params(db, stmt, params_buf, params_len);
