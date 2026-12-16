@@ -6,12 +6,13 @@ const textDecoder = new TextDecoder();
 const INITIAL_TOC_CAP = 64 * 1024;
 
 function readCString(buffer, ptr) {
-    if (!ptr) return '';
+    const start = ptr >>> 0;
+    if (!start) return '';
     const u8 = new Uint8Array(buffer);
-    let end = ptr;
-    const limit = Math.min(u8.length, ptr + 4096);
+    let end = start;
+    const limit = Math.min(u8.length, start + 4096);
     while (end < limit && u8[end] !== 0) end++;
-    return textDecoder.decode(u8.slice(ptr, end));
+    return textDecoder.decode(u8.slice(start, end));
 }
 
 export class WorkerACore {
