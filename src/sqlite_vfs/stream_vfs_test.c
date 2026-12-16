@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +11,9 @@
 
 #include "sqlite3.h"
 #include "stream_vfs.h"
+#include "vfs_fs.h"
+#include "vfs_hal.h"
+#include "vfs_policy.h"
 
 #define MOCK_ERR_BUILD_ROTATED (-2)
 #define MOCK_ERR_IO            (-3)
@@ -352,12 +358,283 @@ static void test_real_sqlite_queries_and_fts5_zero_temp_opens(void) {
     free(db_bytes);
 }
 
+static uint32_t test_crc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (-(crc & 1)));
+        }
+    }
+    return ~crc;
+}
+
+static void put_le16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
+static void put_le32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_le64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+
+/* Pack a single file into a valid VFSI v1 Archive */
+static uint8_t* pack_vfsi_single_file(const char* name, const uint8_t* file_data,
+                                      uint64_t file_size, uint64_t* out_archive_size) {
+    uint32_t name_len = (uint32_t)strlen(name);
+    uint32_t str_off = VFS_FS_HEADER_SIZE + VFS_FS_ENTRY_SIZE; /* 56 */
+    uint64_t data_start = ((uint64_t)str_off + (uint64_t)name_len + 7ULL) & ~7ULL;
+    uint64_t total_size = data_start + file_size;
+
+    uint8_t* arc = (uint8_t*)calloc(1, (size_t)total_size);
+    assert(arc != NULL);
+
+    put_le32(arc + 0, VFS_FS_MAGIC);
+    put_le16(arc + 4, (uint16_t)VFS_FS_VERSION);
+    put_le16(arc + 6, 0);
+    put_le32(arc + 8, 1); /* entry_count */
+    put_le32(arc + 12, 0); /* crc placeholder */
+    put_le32(arc + 16, str_off);
+    put_le32(arc + 20, name_len);
+    put_le64(arc + 24, data_start);
+
+    /* Entry 0 */
+    uint8_t* ep = arc + VFS_FS_HEADER_SIZE;
+    put_le64(ep + 0, data_start);
+    put_le64(ep + 8, file_size);
+    put_le32(ep + 16, 0); /* name_off */
+    put_le32(ep + 20, name_len);
+
+    memcpy(arc + str_off, name, name_len);
+    uint32_t crc = test_crc32(arc, (size_t)data_start);
+    put_le32(arc + 12, crc);
+
+    memcpy(arc + data_start, file_data, (size_t)file_size);
+    *out_archive_size = total_size;
+    return arc;
+}
+
+static void build_manifest_hdr(uint8_t hdr[32], uint64_t archive_size, uint32_t block_shift) {
+    memset(hdr, 0, 32);
+    uint32_t block_size = 1u << block_shift;
+    uint32_t total_blocks = (uint32_t)((archive_size + block_size - 1) / block_size);
+    put_le32(hdr + 0, 0x4D534656u); /* "VFSM" */
+    put_le64(hdr + 8, archive_size);
+    put_le64(hdr + 16, 0x123456789ABCDEF0ULL);
+    put_le32(hdr + 24, total_blocks);
+    hdr[28] = (uint8_t)block_shift;
+    hdr[29] = 2;  /* neighbor_id_bytes */
+    hdr[30] = 20; /* pack_shift (1 MiB) */
+    hdr[31] = 16; /* default_pool_mb (16 MiB) */
+}
+
+typedef struct FakeWorkerB {
+    VfsClientContext* ctx;
+    const uint8_t*    archive;
+    uint64_t          archive_size;
+    uint32_t          rotate_on_block; /* VFS_INVALID_BLOCK => never rotate */
+    _Atomic int       stop;
+    _Atomic uint32_t  blocks_filled;
+} FakeWorkerB;
+
+static void* fake_worker_b_main(void* arg) {
+    FakeWorkerB* wb = (FakeWorkerB*)arg;
+    VfsClientContext* ctx = wb->ctx;
+    SabControlHeader* ctrl = ctx->ctrl;
+    uint32_t block_shift = ctrl->block_shift;
+    uint32_t block_size = 1u << block_shift;
+
+    while (!atomic_load_explicit(&wb->stop, memory_order_acquire)) {
+        int32_t futex_val = atomic_load_explicit(&ctrl->miss_futex, memory_order_acquire);
+        uint32_t r = atomic_load_explicit(&ctrl->miss_read_idx, memory_order_relaxed);
+        uint32_t w = atomic_load_explicit(&ctrl->miss_write_idx, memory_order_acquire);
+
+        if (r == w) {
+            hal_futex_wait(&ctrl->miss_futex, futex_val, 5);
+            continue;
+        }
+
+        while (r != w) {
+            uint32_t slot = r & VFS_MISS_RING_MASK;
+            uint32_t b = VFS_INVALID_BLOCK;
+            while ((b = atomic_load_explicit(&ctrl->miss_ring[slot], memory_order_acquire)) == VFS_INVALID_BLOCK) {
+                if (atomic_load_explicit(&wb->stop, memory_order_acquire)) return NULL;
+            }
+            atomic_store_explicit(&ctrl->miss_ring[slot], VFS_INVALID_BLOCK, memory_order_relaxed);
+            r++;
+            atomic_store_explicit(&ctrl->miss_read_idx, r, memory_order_release);
+
+            if (b == wb->rotate_on_block) {
+                atomic_store_explicit(&ctrl->build_rotated_flag, 1, memory_order_release);
+                atomic_fetch_add_explicit(&ctrl->io_futex, 1, memory_order_release);
+                hal_futex_wake(&ctrl->io_futex, INT32_MAX);
+                continue;
+            }
+
+            if (is_block_ready_or_loading(ctx, b)) continue;
+
+            uint32_t s = vfs_policy_set_index(b, ctrl->num_sets);
+            size_t chosen = (size_t)-1;
+            for (uint32_t way = 0; way < VFS_SET_WAYS; way++) {
+                size_t f = (size_t)s * VFS_SET_WAYS + way;
+                if (atomic_load_explicit(&ctx->dir[f].state, memory_order_acquire) == FRAME_EMPTY) {
+                    chosen = f;
+                    break;
+                }
+            }
+            assert(chosen != (size_t)-1);
+
+            uint64_t src_off = (uint64_t)b << block_shift;
+            size_t copy_len = 0;
+            if (src_off < wb->archive_size) {
+                copy_len = block_size;
+                if (src_off + copy_len > wb->archive_size) {
+                    copy_len = (size_t)(wb->archive_size - src_off);
+                }
+                memcpy(ctx->slab + (chosen << block_shift), wb->archive + src_off, copy_len);
+            }
+            if (copy_len < block_size) {
+                memset(ctx->slab + (chosen << block_shift) + copy_len, 0, block_size - copy_len);
+            }
+            atomic_store_explicit(&ctx->dir[chosen].block_id, b, memory_order_relaxed);
+            atomic_store_explicit(&ctx->dir[chosen].state, FRAME_READY, memory_order_release);
+            atomic_fetch_add_explicit(&wb->blocks_filled, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ctrl->io_futex, 1, memory_order_release);
+            hal_futex_wake(&ctrl->io_futex, INT32_MAX);
+        }
+    }
+    return NULL;
+}
+
+static uint8_t* build_multiblock_sqlite_db(uint64_t* out_size) {
+    sqlite3* mem = NULL;
+    assert(sqlite3_open_v2(":memory:", &mem,
+                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK);
+    exec_ok(mem, "PRAGMA page_size = 8192;");
+    exec_ok(mem, "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);");
+    exec_ok(mem, "BEGIN;");
+    /* ~220 KiB DB spanning >= 4 x 64 KiB Blocks so queries trigger real multi-block misses */
+    char pad[256];
+    memset(pad, 'x', sizeof(pad) - 1);
+    pad[sizeof(pad) - 1] = '\0';
+    for (int i = 1; i <= 700; i++) {
+        char sql[512];
+        snprintf(sql, sizeof(sql), "INSERT INTO items VALUES (%d, 'row-%d-%s');", i, i, pad);
+        exec_ok(mem, sql);
+    }
+    exec_ok(mem, "COMMIT;");
+
+    sqlite3_int64 sz = 0;
+    unsigned char* raw = sqlite3_serialize(mem, "main", &sz, 0);
+    assert(raw != NULL && sz > 196608); /* > 3 x 64 KiB */
+    uint8_t* copy = (uint8_t*)malloc((size_t)sz);
+    assert(copy != NULL);
+    memcpy(copy, raw, (size_t)sz);
+    sqlite3_free(raw);
+    assert(sqlite3_close(mem) == SQLITE_OK);
+    *out_size = (uint64_t)sz;
+    return copy;
+}
+
+static void test_vfsi_arena_pthread_miss_fill_and_build_rotation(void) {
+    printf("  test_vfsi_arena_pthread_miss_fill_and_build_rotation...\n");
+    uint64_t db_size = 0;
+    uint8_t* db_bytes = build_multiblock_sqlite_db(&db_size);
+
+    uint64_t archive_size = 0;
+    uint8_t* archive = pack_vfsi_single_file("db.sqlite", db_bytes, db_size, &archive_size);
+    free(db_bytes);
+
+    uint8_t manifest_hdr[32];
+    build_manifest_hdr(manifest_hdr, archive_size, 16);
+
+    const size_t arena_bytes = VFS_ARENA_SLAB_OFFSET + (16u * 1024u * 1024u);
+    void* arena = calloc(1, arena_bytes);
+    assert(arena != NULL);
+
+    /* Part A: Simulated Worker B fills all misses on demand under TSan */
+    VfsClientContext ctx;
+    assert(vfs_init_arena(&ctx, arena, manifest_hdr) == VFS_OK);
+
+    FakeWorkerB wb = {
+        .ctx = &ctx,
+        .archive = archive,
+        .archive_size = archive_size,
+        .rotate_on_block = VFS_INVALID_BLOCK,
+        .stop = 0,
+        .blocks_filled = 0,
+    };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, fake_worker_b_main, &wb) == 0);
+
+    VfsFs fs;
+    memset(&fs, 0, sizeof(fs));
+    uint8_t* toc_buf = (uint8_t*)malloc(4096);
+    assert(toc_buf != NULL);
+    assert(vfs_fs_mount(&fs, &ctx, toc_buf, 4096, VFS_FS_MOUNT_TELEM_HYBRID, NULL) == VFS_FS_OK);
+
+    sqlite3* db = NULL;
+    assert(streamdb_open(&fs, "db.sqlite", &db) == SQLITE_OK && db != NULL);
+    assert(streamdb_is_build_rotated() == 0);
+
+    sqlite3_stmt* stmt = NULL;
+    assert(sqlite3_prepare_v2(db, "SELECT COUNT(*), SUM(id) FROM items;", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int(stmt, 0) == 700);
+    assert(sqlite3_column_int(stmt, 1) == (700 * 701) / 2);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    assert(atomic_load_explicit(&wb.blocks_filled, memory_order_relaxed) >= 3);
+    assert(atomic_load_explicit(&ctx.ctrl->l1_misses, memory_order_relaxed) >= 3);
+
+    assert(streamdb_close(db) == SQLITE_OK);
+    assert(vfs_fs_unmount(&fs) == VFS_FS_OK);
+
+    atomic_store_explicit(&wb.stop, 1, memory_order_release);
+    atomic_fetch_add_explicit(&ctx.ctrl->miss_futex, 1, memory_order_release);
+    hal_futex_wake(&ctx.ctrl->miss_futex, 1);
+    assert(pthread_join(th, NULL) == 0);
+
+    /* Part B: Mid-query Build Rotation on Block 2 (including straddling-block pages) */
+    memset(arena, 0, arena_bytes);
+    assert(vfs_init_arena(&ctx, arena, manifest_hdr) == VFS_OK);
+
+    wb.rotate_on_block = 2;
+    atomic_store_explicit(&wb.stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&wb.blocks_filled, 0, memory_order_relaxed);
+    assert(pthread_create(&th, NULL, fake_worker_b_main, &wb) == 0);
+
+    memset(&fs, 0, sizeof(fs));
+    assert(vfs_fs_mount(&fs, &ctx, toc_buf, 4096, VFS_FS_MOUNT_TELEM_HYBRID, NULL) == VFS_FS_OK);
+
+    db = NULL;
+    assert(streamdb_open(&fs, "db.sqlite", &db) == SQLITE_OK && db != NULL);
+    assert(streamdb_is_build_rotated() == 0);
+
+    int rc = sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM items WHERE body LIKE '%row-650%';", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    assert((rc & 0xFF) == SQLITE_IOERR);
+    assert(streamdb_is_build_rotated() == 1);
+
+    assert(streamdb_close(db) == SQLITE_OK);
+    assert(vfs_fs_unmount(&fs) == VFS_FS_OK);
+
+    atomic_store_explicit(&wb.stop, 1, memory_order_release);
+    atomic_fetch_add_explicit(&ctx.ctrl->miss_futex, 1, memory_order_release);
+    hal_futex_wake(&ctx.ctrl->miss_futex, 1);
+    assert(pthread_join(th, NULL) == 0);
+
+    free(toc_buf);
+    free(arena);
+    free(archive);
+}
+
 int main(void) {
     assert(sqlite3_initialize() == SQLITE_OK);
     test_struct_size_exports();
     test_vfs_open_access_and_filecontrol_contracts();
     test_xread_eof_midread_and_build_rotation();
     test_real_sqlite_queries_and_fts5_zero_temp_opens();
+    test_vfsi_arena_pthread_miss_fill_and_build_rotation();
     assert(sqlite3_shutdown() == SQLITE_OK);
     printf("ALL stream_vfs tests PASSED.\n");
     return 0;
