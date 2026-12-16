@@ -223,27 +223,27 @@ test('WorkerACore requests RETRY_SMALLER_POOL when maxMemoryMB is tighter than i
         postToWorkerB: (msg) => toB.push(msg),
     });
 
-    core.configure({ maxMemoryMB: 100 });
-    // 64.5 MiB arena -> initialPages = 1024 + 1032 = 2056 > 1600 (100 MiB)
+    core.configure({ maxMemoryMB: 65 });
+    // 2 MiB arena -> initialPages = 1024 + 32 = 1056 > 1040 (65 MiB)
     await core.handleWorkerBMessage({
         type: 'GEOMETRY',
         manifestHeaderBytes: new Uint8Array(32),
         effectivePoolMB: 64,
-        arenaBytes: 0x80000 + 64 * 1024 * 1024,
+        arenaBytes: 32 * 65536,
     });
     assert.equal(memCalls.length, 0);
     assert.equal(toB[0].type, 'RETRY_SMALLER_POOL');
 
-    // 32.5 MiB arena -> initialPages = 1024 + 520 = 1544 <= 1600 -> succeeds at maximum 1600
+    // 64 KiB arena -> initialPages = 1024 + 1 = 1025 <= 1040 -> succeeds at maximum 1040
     await core.handleWorkerBMessage({
         type: 'GEOMETRY',
         manifestHeaderBytes: new Uint8Array(32),
         effectivePoolMB: 32,
-        arenaBytes: 0x80000 + 32 * 1024 * 1024,
+        arenaBytes: 65536,
     });
     assert.equal(memCalls.length, 1);
-    assert.equal(memCalls[0].initial, 1544);
-    assert.equal(memCalls[0].maximum, 1600);
+    assert.equal(memCalls[0].initial, 1025);
+    assert.equal(memCalls[0].maximum, 1040);
     assert.equal(toB[1].type, 'ARENA_READY');
 });
 
