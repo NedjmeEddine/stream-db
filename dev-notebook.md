@@ -46,6 +46,15 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 | **Header OOM DoS** *(`ponytail-review` #2)* | `decodeQueryResult` called `new Array(colCount)` and `new Array(rowCount)` before validating `bytes.length`, allowing corrupt 8-byte headers to OOM or return fake empty rows (`colCount = 0, rowCount > 0`). | Added upfront length checks (`colCount * 4` and `rowCount * colCount` vs remaining bytes) and inflated-count tests. | Always validate wire-header counts against remaining buffer length before allocating arrays/buffers. |
 | **Missing cleanup tests** *(`ponytail-review` #3)* | `streamdb_query_bin` had no tests for empty/comment-only SQL, `;;` multi-statement, or mid-step Build Rotation buffer cleanup. | Added all three assertions under ASan/TSan in `test_query_bin_roundtrip_and_errors`. | Exercise every early-return and mid-loop failure branch of a C serializer under ASan. |
 
+### Milestone 4 — Single-WASM Build, Worker Runtime & SDK (`e80c895` → `f36c3f8`)
+
+| Category | What went wrong | Fix applied | Reusable rule for future work |
+|---|---|---|---|
+| **Zombie handle after crash** *(`ponytail-review` #1)* | Worker `error` rejected only in-flight calls and Worker B `FATAL` was ignored after `open()`, so subsequent `query()`/`getStats()` hung forever. | Added sticky `_fatalError` latch checked in `query()`, `_drainQueue()`, and `getStats()`. | Every fatal worker/channel event needs a sticky latch so future calls fail fast instead of hanging. |
+| **OPFS close race** *(`ponytail-review` #2)* | `worker_b.js` flushed OPFS then awaited telemetry for `250 ms` before closing `opfsHandle`, leaving it writable during shutdown and unlocked late on timeout. | Detached `core.opfsHandle` and closed `opfsHandle` synchronously before awaiting telemetry. | Flush and close local exclusive storage locks synchronously before any network `await` during teardown. |
+| **WASM32 `size_t` wrap & signed ptr** *(`ponytail-review` #3, #5)* | `maxResultBytes > 0xFFFFFFFF` wrapped modulo $2^{32}$ (`4 GiB` → `0` unlimited); `_streamdb_last_error` returns unwrapped signed WASM `i32`. | Bounded `maxResultBytes` to `0..0xFFFFFFFF` in `StreamDB.open` and coerced `ptr >>> 0` in `readCString`. | Always validate JS numbers against 32-bit unsigned limits (`0xFFFFFFFF`) and coerce raw WASM pointers with `>>> 0`. |
+| **Memory cap & path consistency** *(`ponytail-review` #4, #6, #7)* | Tight `maxMemoryMB` raised `maximumPages` instead of shrinking the L1 pool; leading `'/'` in `dbPath` broke `_vfs_fs_stat`; telemetry `fetch` was deferred one microtask. | Sent `RETRY_SMALLER_POOL` when `requestedPages < initialPages`, stripped leading `'/'` before `_vfs_fs_stat`, and invoked telemetry `fetchImpl` synchronously. | Honor lower resource caps by shrinking allocations rather than clamping upward; normalize paths at one boundary; start `keepalive` fetches synchronously. |
+
 ---
 
 ## 3. Pre-Code Edge-Case Checklist (Upcoming Milestones)
@@ -62,13 +71,13 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 - [x] Reject multi-statement SQL explicitly (loop `sqlite3_prepare_v2` over `pzTail` so `;;` cannot bypass).
 - [x] Check every `malloc`/`realloc` for `NULL`, free partial buffers, and return `SQLITE_NOMEM` leaving `sqlite3*` healthy for subsequent queries.
 - [x] Use `memcpy` / byte-shift LE helpers (no unaligned pointer casts); round-trip `NULL`, unsafe `INT64` (`BigInt`), `FLOAT64`, UTF-8 `TEXT` (`SharedArrayBuffer`-safe), and `0x00..0xFF` `BLOB`.
-- [ ] Always free the C result buffer inside JS `try / finally` even if decoding throws *(enforced in `web/worker_a.js`, Milestone 4.3)*.
+- [x] Always free the C result buffer inside JS `try / finally` even if decoding throws *(enforced in `web/worker_a_core.mjs`, Milestone 4.3)*.
 
 ### Milestone 4 — Single-WASM Build, Worker A/B & SDK (`Makefile`, `web/`)
-- [ ] Main thread (`streamdb_client.mjs`) never touches `SharedArrayBuffer`, `wasmMemory.buffer`, or `Atomics.wait()`.
-- [ ] `worker_b.js`: strip `/packs/` → `${baseUrl}/pak_*`, map telemetry `404`/`405` → `507`, tally `bytesTransferred`/`packRequests` without consuming `resp.arrayBuffer()`, partition OPFS by `cache_${dbId}.opfs` with **Stream-Only Mode** fallback.
-- [ ] `worker_a.js`: omit upstream's unused `4 MiB` `scratchBufPtr`, honor `maxMemoryMB` override and `RETRY_SMALLER_POOL` (`64 → 32 → 16 MB`).
-- [ ] `db.close()`: reject queued queries immediately with `DatabaseClosedError` (`DB_CLOSED`), cap telemetry flush + OPFS close wait at `<= 1000 ms`, then unconditionally `terminate()` both workers.
+- [x] Main thread (`streamdb_client.mjs`) never touches `SharedArrayBuffer`, `wasmMemory.buffer`, or `Atomics.wait()`.
+- [x] `worker_b.js`: strip `/packs/` → `${baseUrl}/pak_*`, map telemetry `404`/`405` → `507`, tally `bytesTransferred`/`packRequests` without consuming `resp.arrayBuffer()`, partition OPFS by `cache_${dbId}.opfs` with **Stream-Only Mode** fallback.
+- [x] `worker_a.js` / `worker_a_core.mjs`: omit upstream's unused `4 MiB` `scratchBufPtr`, honor `maxMemoryMB` override and `RETRY_SMALLER_POOL` (`64 → 32 → 16 MB`).
+- [x] `db.close()`: reject queued queries immediately with `DatabaseClosedError` (`DB_CLOSED`), cap telemetry flush + OPFS close wait at `<= 1000 ms`, then unconditionally `terminate()` both workers.
 
 ### Milestones 5–6 — Sample DB, Playground, E2E & Geometry Bake-Off
 - [ ] Keep `web/` symlinks into `externals/vfs-streamer/client/web/` intact and `data/` gitignored.
