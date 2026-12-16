@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -23,15 +24,25 @@ func init() {
 }
 
 const (
-	manifestHeaderSize = 32
-	manifestMagic      = uint32(0x4D534656) // "VFSM" LE
-	manifestVersion    = uint16(1)
+	manifestHeaderSize    = 32
+	manifestMagic         = uint32(0x4D534656) // "VFSM" LE
+	manifestVersion       = uint16(1)
+	transitionHeaderSize  = 16
+	transitionLogMagic    = uint32(0x54534656) // "VFST" LE
+	transitionLogVersion  = uint8(1)
+	defaultMaxLogBytes    = int64(64 << 20)
+	defaultTelemetryRPM   = 60
+	maxTelemetryBodyBytes = int64(262144)
+	maxLimiterEntries     = 4096
 )
 
 // Config configures the streamdb HTTP server.
 type Config struct {
-	DataDir string
-	WebDir  string
+	DataDir        string
+	TransitionsDir string
+	WebDir         string
+	MaxLogBytes    int64
+	TelemetryRPM   int
 }
 
 type manifestHeader struct {
@@ -60,30 +71,76 @@ type dbSnapshot struct {
 	buildEtagHex    string
 	quotedBuildEtag string
 	packHandles     map[string]packHandle
+
+	logMu   sync.Mutex
+	logFile *os.File
+	logSize int64
+}
+
+type rateWindow struct {
+	start time.Time
+	count int
 }
 
 // Server serves static assets, database catalogs, builds, and transition telemetry.
 type Server struct {
-	dataDir    string
-	webDir     string
-	webHandler http.Handler
+	dataDir        string
+	transitionsDir string
+	webDir         string
+	webHandler     http.Handler
+	maxLogBytes    int64
+	telemetryRPM   int
 
 	dbsMu  sync.RWMutex
+	loadMu sync.Mutex
 	closed bool
 	dbs    map[string]*dbSnapshot
+
+	limiterMu sync.Mutex
+	limiters  map[string]*rateWindow
 }
 
 func newServer(cfg Config) *Server {
+	if cfg.MaxLogBytes <= 0 {
+		cfg.MaxLogBytes = defaultMaxLogBytes
+	}
+	if cfg.TelemetryRPM <= 0 {
+		cfg.TelemetryRPM = defaultTelemetryRPM
+	}
 	var webHandler http.Handler
 	if cfg.WebDir != "" {
 		webHandler = http.FileServer(http.Dir(cfg.WebDir))
 	}
 	return &Server{
-		dataDir:    cfg.DataDir,
-		webDir:     cfg.WebDir,
-		webHandler: webHandler,
-		dbs:        make(map[string]*dbSnapshot),
+		dataDir:        cfg.DataDir,
+		transitionsDir: cfg.TransitionsDir,
+		webDir:         cfg.WebDir,
+		webHandler:     webHandler,
+		maxLogBytes:    cfg.MaxLogBytes,
+		telemetryRPM:   cfg.TelemetryRPM,
+		dbs:            make(map[string]*dbSnapshot),
+		limiters:       make(map[string]*rateWindow),
 	}
+}
+
+func closeSnapshotHandles(snap *dbSnapshot) {
+	if snap == nil {
+		return
+	}
+	snap.mu.Lock()
+	snap.closed = true
+	snap.logMu.Lock()
+	if snap.logFile != nil {
+		_ = snap.logFile.Sync()
+		_ = snap.logFile.Close()
+		snap.logFile = nil
+	}
+	snap.logMu.Unlock()
+	for _, ph := range snap.packHandles {
+		_ = ph.file.Close()
+	}
+	snap.packHandles = nil
+	snap.mu.Unlock()
 }
 
 func (s *Server) Close() error {
@@ -101,13 +158,7 @@ func (s *Server) Close() error {
 	s.dbsMu.Unlock()
 
 	for _, snap := range snaps {
-		snap.mu.Lock()
-		snap.closed = true
-		for _, ph := range snap.packHandles {
-			_ = ph.file.Close()
-		}
-		snap.packHandles = nil
-		snap.mu.Unlock()
+		closeSnapshotHandles(snap)
 	}
 	return nil
 }
@@ -212,6 +263,58 @@ func expectedPackByteSize(h manifestHeader, packIndex uint32) int64 {
 	return int64(rem << h.blockShift)
 }
 
+func openTransitionLog(dir string, h manifestHeader) (*os.File, int64, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, 0, err
+	}
+	logPath := filepath.Join(dir, fmt.Sprintf("transitions_%016x.log", h.buildEtagHash))
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+
+	var hdr [transitionHeaderSize]byte
+	if st.Size() < transitionHeaderSize {
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return nil, 0, err
+		}
+		binary.LittleEndian.PutUint32(hdr[0:4], transitionLogMagic)
+		hdr[4] = transitionLogVersion
+		hdr[5] = h.neighborIDBytes
+		binary.LittleEndian.PutUint16(hdr[6:8], 0)
+		binary.LittleEndian.PutUint64(hdr[8:16], h.buildEtagHash)
+		if _, err := f.Write(hdr[:]); err != nil {
+			_ = f.Close()
+			return nil, 0, err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return nil, 0, err
+		}
+		return f, transitionHeaderSize, nil
+	}
+
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	magic := binary.LittleEndian.Uint32(hdr[0:4])
+	ver := hdr[4]
+	idBytes := hdr[5]
+	etag := binary.LittleEndian.Uint64(hdr[8:16])
+	if magic != transitionLogMagic || ver != transitionLogVersion || idBytes != h.neighborIDBytes || etag != h.buildEtagHash {
+		_ = f.Close()
+		return nil, 0, errors.New("telemetry: transitions log header mismatch")
+	}
+	return f, st.Size(), nil
+}
+
 func (s *Server) loadDBSnapshot(dbID string) (*dbSnapshot, error) {
 	if s.dataDir == "" {
 		return nil, os.ErrNotExist
@@ -255,6 +358,16 @@ func (s *Server) loadDBSnapshot(dbID string) (*dbSnapshot, error) {
 		packHandles[filename] = packHandle{file: f, size: st.Size(), modTime: st.ModTime()}
 	}
 
+	var logFile *os.File
+	var logSize int64
+	if s.transitionsDir != "" {
+		logFile, logSize, err = openTransitionLog(filepath.Join(s.transitionsDir, dbID), h)
+		if err != nil {
+			closePacks()
+			return nil, err
+		}
+	}
+
 	hasher := fnv.New64a()
 	_, _ = hasher.Write(manifestData)
 	buildEtagHex := fmt.Sprintf("%016x", h.buildEtagHash)
@@ -266,6 +379,8 @@ func (s *Server) loadDBSnapshot(dbID string) (*dbSnapshot, error) {
 		buildEtagHex:    buildEtagHex,
 		quotedBuildEtag: fmt.Sprintf("\"%s\"", buildEtagHex),
 		packHandles:     packHandles,
+		logFile:         logFile,
+		logSize:         logSize,
 	}, nil
 }
 
@@ -280,33 +395,38 @@ func (s *Server) acquireDB(dbID string) (*dbSnapshot, int, error) {
 	s.dbsMu.RUnlock()
 
 	if snap == nil {
-		loaded, err := s.loadDBSnapshot(dbID)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, http.StatusNotFound, err
-			}
-			return nil, http.StatusInternalServerError, err
-		}
-
-		s.dbsMu.Lock()
+		s.loadMu.Lock()
+		s.dbsMu.RLock()
 		if s.closed {
-			s.dbsMu.Unlock()
-			for _, ph := range loaded.packHandles {
-				_ = ph.file.Close()
-			}
+			s.dbsMu.RUnlock()
+			s.loadMu.Unlock()
 			return nil, http.StatusServiceUnavailable, errors.New("server closed")
 		}
-		if existing := s.dbs[dbID]; existing != nil {
-			s.dbsMu.Unlock()
-			for _, ph := range loaded.packHandles {
-				_ = ph.file.Close()
+		snap = s.dbs[dbID]
+		s.dbsMu.RUnlock()
+
+		if snap == nil {
+			loaded, err := s.loadDBSnapshot(dbID)
+			if err != nil {
+				s.loadMu.Unlock()
+				if errors.Is(err, os.ErrNotExist) {
+					return nil, http.StatusNotFound, err
+				}
+				return nil, http.StatusInternalServerError, err
 			}
-			snap = existing
-		} else {
+
+			s.dbsMu.Lock()
+			if s.closed {
+				s.dbsMu.Unlock()
+				s.loadMu.Unlock()
+				closeSnapshotHandles(loaded)
+				return nil, http.StatusServiceUnavailable, errors.New("server closed")
+			}
 			s.dbs[dbID] = loaded
 			s.dbsMu.Unlock()
 			snap = loaded
 		}
+		s.loadMu.Unlock()
 	}
 
 	snap.mu.RLock()
@@ -315,6 +435,55 @@ func (s *Server) acquireDB(dbID string) (*dbSnapshot, int, error) {
 		return nil, http.StatusServiceUnavailable, errors.New("server closed")
 	}
 	return snap, http.StatusOK, nil
+}
+
+func (s *Server) checkRateLimit(remoteAddr string) bool {
+	ip, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		ip = remoteAddr
+	}
+
+	s.limiterMu.Lock()
+	defer s.limiterMu.Unlock()
+
+	now := time.Now()
+	if win, ok := s.limiters[ip]; ok {
+		if now.Sub(win.start) <= time.Minute {
+			if win.count >= s.telemetryRPM {
+				return false
+			}
+			win.count++
+			return true
+		}
+		win.start = now
+		win.count = 1
+		return true
+	}
+
+	if len(s.limiters) >= maxLimiterEntries {
+		evicted := false
+		probed := 0
+		for k, v := range s.limiters {
+			if now.Sub(v.start) > time.Minute {
+				delete(s.limiters, k)
+				evicted = true
+				break
+			}
+			probed++
+			if probed >= 16 {
+				break
+			}
+		}
+		if !evicted {
+			for k := range s.limiters {
+				delete(s.limiters, k)
+				break
+			}
+		}
+	}
+
+	s.limiters[ip] = &rateWindow{start: now, count: 1}
+	return true
 }
 
 // Handler builds the HTTP handler with CORS, CORP, and traversal checks.
@@ -401,6 +570,11 @@ func (s *Server) handleDB(w http.ResponseWriter, r *http.Request, rest string) {
 		return
 	}
 
+	if subPath == "telemetry/transitions" {
+		s.handleTelemetry(w, r, dbID)
+		return
+	}
+
 	if strings.HasPrefix(subPath, "pak_") && !strings.Contains(subPath, "/") {
 		s.handlePack(w, r, dbID, subPath)
 		return
@@ -451,4 +625,86 @@ func (s *Server) handlePack(w http.ResponseWriter, r *http.Request, dbID, filena
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("ETag", snap.quotedBuildEtag)
 	http.ServeContent(w, r, filename, ph.modTime, io.NewSectionReader(ph.file, 0, ph.size))
+}
+
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request, dbID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkRateLimit(r.RemoteAddr) {
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		return
+	}
+
+	snap, code, err := s.acquireDB(dbID)
+	if err != nil {
+		http.Error(w, err.Error(), code)
+		return
+	}
+	defer snap.mu.RUnlock()
+
+	if snap.logFile == nil {
+		http.Error(w, "Insufficient Storage", http.StatusInsufficientStorage)
+		return
+	}
+
+	buildParam := strings.Trim(r.URL.Query().Get("build"), "\"")
+	if !strings.EqualFold(buildParam, snap.buildEtagHex) {
+		http.Error(w, "Conflict", http.StatusConflict)
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTelemetryBodyBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	recSize := int(snap.header.neighborIDBytes) * 2
+	if len(body) == 0 || len(body)%recSize != 0 {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	validBuf := make([]byte, 0, len(body))
+	totalBlocks := snap.header.totalBlocks
+	for off := 0; off < len(body); off += recSize {
+		var prev, curr uint32
+		if recSize == 8 {
+			v := binary.LittleEndian.Uint64(body[off : off+8])
+			prev, curr = uint32(v>>32), uint32(v)
+		} else {
+			v := binary.LittleEndian.Uint32(body[off : off+4])
+			prev, curr = v>>16, v&0xFFFF
+		}
+		if prev != curr && prev < totalBlocks && curr < totalBlocks {
+			validBuf = append(validBuf, body[off:off+recSize]...)
+		}
+	}
+
+	if len(validBuf) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	snap.logMu.Lock()
+	defer snap.logMu.Unlock()
+
+	if snap.logSize+int64(len(validBuf)) > s.maxLogBytes {
+		http.Error(w, "Insufficient Storage", http.StatusInsufficientStorage)
+		return
+	}
+
+	if _, err := snap.logFile.Write(validBuf); err != nil {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	snap.logSize += int64(len(validBuf))
+	w.WriteHeader(http.StatusAccepted)
 }

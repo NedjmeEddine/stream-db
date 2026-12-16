@@ -424,3 +424,178 @@ func TestMultiDBManifestAndRangePacks(t *testing.T) {
 		}
 	}
 }
+
+func encodeTransitionRec(idBytes uint8, prev, curr uint32) []byte {
+	if idBytes == 4 {
+		buf := make([]byte, 8)
+		binary.LittleEndian.PutUint64(buf, (uint64(prev)<<32)|uint64(curr))
+		return buf
+	}
+	buf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(buf, (prev<<16)|curr)
+	return buf
+}
+
+func TestPerDBTelemetryValidationCapAndRateLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	transDir := filepath.Join(tmpDir, "transitions")
+
+	// DB with 4-byte neighbor IDs (8-byte transition records) and 2-byte IDs (4-byte records)
+	db4 := writeTestDBBuild(t, filepath.Join(dataDir, "db", "db4"), 4, 0, 4, 0x1111222233334444, 0)
+	db2 := writeTestDBBuild(t, filepath.Join(dataDir, "db", "db2"), 4, 0, 2, 0x5555666677778888, 0)
+
+	// Pre-populate corrupt 5-byte transition log for db4 to verify 16-byte header recovery
+	corruptLogPath := filepath.Join(transDir, "db4", fmt.Sprintf("transitions_%s.log", db4.etagHex))
+	if err := os.MkdirAll(filepath.Dir(corruptLogPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptLogPath, []byte{1, 2, 3, 4, 5}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newServer(Config{
+		DataDir:        dataDir,
+		TransitionsDir: transDir,
+		MaxLogBytes:    128, // 16-byte header + up to 112 bytes of records
+		TelemetryRPM:   5,
+	})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := ts.Client()
+
+	url4 := ts.URL + "/db/db4/telemetry/transitions"
+
+	// 1. Missing / mismatched ?build= returns 409 Conflict
+	resp, err := client.Post(url4, "application/octet-stream", bytes.NewReader(encodeTransitionRec(4, 0, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("missing ?build status = %d, want 409", resp.StatusCode)
+	}
+
+	resp, err = client.Post(url4+"?build=deadbeef", "application/octet-stream", bytes.NewReader(encodeTransitionRec(4, 0, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("wrong ?build status = %d, want 409", resp.StatusCode)
+	}
+
+	// 2. Body > 256 KB returns 413 Request Entity Too Large
+	resp, err = client.Post(url4+"?build="+db4.etagHex, "application/octet-stream", bytes.NewReader(make([]byte, 262145)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("huge body status = %d, want 413", resp.StatusCode)
+	}
+
+	// 3. Unaligned record size returns 400 Bad Request
+	resp, err = client.Post(url4+"?build="+db4.etagHex, "application/octet-stream", bytes.NewReader([]byte{1, 2, 3, 4, 5}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("unaligned body status = %d, want 400", resp.StatusCode)
+	}
+
+	// 4. Self-loop / out-of-range-only payload returns 204 No Content
+	selfLoop := append(encodeTransitionRec(4, 2, 2), encodeTransitionRec(4, 0, 99)...)
+	resp, err = client.Post(url4+"?build="+db4.etagHex, "application/octet-stream", bytes.NewReader(selfLoop))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("all-filtered status = %d, want 204", resp.StatusCode)
+	}
+
+	// 5. Sixth request from same IP hits 429 Too Many Requests (TelemetryRPM=5)
+	valid4 := encodeTransitionRec(4, 0, 3)
+	resp, err = client.Post(url4+"?build="+db4.etagHex, "application/octet-stream", bytes.NewReader(valid4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("6th request status = %d, want 429", resp.StatusCode)
+	}
+
+	// 6. Fresh IP writes valid batch -> 202 Accepted; exceeding MaxLogBytes (128) -> 507 without appending
+	handler := srv.Handler()
+	reqOK, _ := http.NewRequest(http.MethodPost, "/db/db4/telemetry/transitions?build="+db4.etagHex, bytes.NewReader(valid4))
+	reqOK.RemoteAddr = "10.0.0.10:1234"
+	rwOK := httptest.NewRecorder()
+	handler.ServeHTTP(rwOK, reqOK)
+	if rwOK.Code != http.StatusAccepted {
+		t.Fatalf("valid POST status = %d, want 202", rwOK.Code)
+	}
+
+	// Exceeding MaxLogBytes (current 16+8=24; sending 120 bytes -> 144 > 128)
+	var bigValid []byte
+	for i := 0; i < 15; i++ {
+		bigValid = append(bigValid, encodeTransitionRec(4, 1, 2)...)
+	}
+	req507, _ := http.NewRequest(http.MethodPost, "/db/db4/telemetry/transitions?build="+db4.etagHex, bytes.NewReader(bigValid))
+	req507.RemoteAddr = "10.0.0.11:1234"
+	rw507 := httptest.NewRecorder()
+	handler.ServeHTTP(rw507, req507)
+	if rw507.Code != http.StatusInsufficientStorage {
+		t.Fatalf("over-cap status = %d, want 507", rw507.Code)
+	}
+
+	// 7. Concurrent appends to 2-byte ID DB db2 under -race (different per-IP addresses)
+	const workers = 12
+	var wg sync.WaitGroup
+	rec2 := encodeTransitionRec(2, 1, 3)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			req, _ := http.NewRequest(http.MethodPost, "/db/db2/telemetry/transitions?build="+db2.etagHex, bytes.NewReader(rec2))
+			req.RemoteAddr = fmt.Sprintf("10.1.0.%d:9000", id)
+			rw := httptest.NewRecorder()
+			handler.ServeHTTP(rw, req)
+			if rw.Code != http.StatusAccepted {
+				t.Errorf("concurrent db2 POST status = %d, want 202", rw.Code)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close failed: %v", err)
+	}
+
+	// Verify persisted logs on disk after Close() (16-byte header + valid records; 507 request not appended)
+	raw4, err := os.ReadFile(corruptLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw4) != 16+8 {
+		t.Fatalf("db4 log len = %d, want 24 (header+1 record, 507 rejected)", len(raw4))
+	}
+	if gotMagic := binary.LittleEndian.Uint32(raw4[0:4]); gotMagic != 0x54534656 {
+		t.Errorf("db4 log magic = 0x%x, want 0x54534656", gotMagic)
+	}
+	if !bytes.Equal(raw4[16:24], valid4) {
+		t.Errorf("db4 record mismatch: %x != %x", raw4[16:24], valid4)
+	}
+
+	log2Path := filepath.Join(transDir, "db2", fmt.Sprintf("transitions_%s.log", db2.etagHex))
+	raw2, err := os.ReadFile(log2Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantLen2 := 16 + workers*4; len(raw2) != wantLen2 {
+		t.Fatalf("db2 log len = %d, want %d", len(raw2), wantLen2)
+	}
+}
