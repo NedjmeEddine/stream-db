@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
@@ -10,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestStaticWebCOOPCOEPMimeSymlinksAndCatalog(t *testing.T) {
@@ -597,5 +601,71 @@ func TestPerDBTelemetryValidationCapAndRateLimit(t *testing.T) {
 	}
 	if wantLen2 := 16 + workers*4; len(raw2) != wantLen2 {
 		t.Fatalf("db2 log len = %d, want %d", len(raw2), wantLen2)
+	}
+}
+
+func TestCLIRunServesAndShutsDown(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	webDir := filepath.Join(tmpDir, "web")
+	transDir := filepath.Join(tmpDir, "transitions")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(webDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "catalog.json"), []byte(`{"databases":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bad flag returns non-zero exit code
+	var errOut bytes.Buffer
+	if code := runContext(context.Background(), []string{"-unknown-flag"}, io.Discard, &errOut); code == 0 {
+		t.Fatalf("expected non-zero exit code on bad flag")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		defer pw.Close()
+		done <- runContext(ctx, []string{
+			"-addr", "127.0.0.1:0",
+			"-data-dir", dataDir,
+			"-transitions-dir", transDir,
+			"-web-dir", webDir,
+		}, pw, &errOut)
+	}()
+
+	line, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed reading startup line: %v (%s)", err, errOut.String())
+	}
+	const prefix = "streamdb-server listening on "
+	if !strings.HasPrefix(line, prefix) {
+		t.Fatalf("unexpected startup line %q", line)
+	}
+	addr := strings.TrimSpace(strings.SplitN(strings.TrimPrefix(line, prefix), " ", 2)[0])
+
+	resp, err := http.Get("http://" + addr + "/catalog.json")
+	if err != nil {
+		t.Fatalf("GET live /catalog.json failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("live /catalog.json status = %d, want 200", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("runContext exit code = %d, want 0 (%s)", code, errOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runContext did not shut down within 5s")
 	}
 }

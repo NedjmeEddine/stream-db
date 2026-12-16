@@ -12,7 +12,7 @@ fetch-sqlite:
 server:
 	mkdir -p bin
 	cd externals/vfs-streamer && go build -o ../../bin/markov-pack ./cmd/markov-pack
-	@echo "Add cmd/streamdb-server build here when ready."
+	go build -o bin/streamdb-server ./cmd/streamdb-server
 
 clean:
 	rm -rf $(BUILD_DIR) bin

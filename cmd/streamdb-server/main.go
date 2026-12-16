@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -11,10 +13,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -707,4 +711,80 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request, dbID st
 	}
 	snap.logSize += int64(len(validBuf))
 	w.WriteHeader(http.StatusAccepted)
+}
+
+func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("streamdb-server", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	addr := fs.String("addr", ":8080", "TCP listen address")
+	dataDir := fs.String("data-dir", "./data", "Root directory containing catalog.json and db/<dbId>/")
+	transitionsDir := fs.String("transitions-dir", "./transitions", "Root directory for per-DB transition logs")
+	webDir := fs.String("web-dir", "./web", "Static web directory served with COOP/COEP headers")
+	maxLogBytes := fs.Int64("max-log-bytes", defaultMaxLogBytes, "Maximum bytes per build transition log")
+	telemetryRPM := fs.Int("telemetry-rpm", defaultTelemetryRPM, "Per-IP rate limit on transition telemetry POSTs")
+
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(stderr, "listen error: %v\n", err)
+		return 1
+	}
+
+	srv := newServer(Config{
+		DataDir:        *dataDir,
+		TransitionsDir: *transitionsDir,
+		WebDir:         *webDir,
+		MaxLogBytes:    *maxLogBytes,
+		TelemetryRPM:   *telemetryRPM,
+	})
+	defer srv.Close()
+
+	httpServer := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	fmt.Fprintf(stdout, "streamdb-server listening on %s (data-dir=%s web-dir=%s)\n", ln.Addr().String(), *dataDir, *webDir)
+
+	errCh := make(chan error, 1)
+	go func() {
+		err := httpServer.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutCtx); err != nil {
+			fmt.Fprintf(stderr, "shutdown error: %v\n", err)
+			return 1
+		}
+		if err := <-errCh; err != nil {
+			fmt.Fprintf(stderr, "server error: %v\n", err)
+			return 1
+		}
+		return 0
+	case err := <-errCh:
+		if err != nil {
+			fmt.Fprintf(stderr, "server error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(runContext(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
