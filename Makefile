@@ -1,5 +1,6 @@
 CC ?= gcc
 EMCC ?= $(shell which emcc 2>/dev/null || echo $(HOME)/.local/share/emsdk/upstream/emscripten/emcc)
+# Locked by Step 6.2 page-size bake-off (4096 vs 8192 vs 65536 @ 64 KiB blocks)
 PAGE_SIZE ?= 8192
 
 BUILD_DIR = build

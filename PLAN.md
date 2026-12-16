@@ -184,3 +184,24 @@ Every step follows **`RED (failing test) → GREEN (minimal code) → Verificati
   6. Simulated `404` pack surfaces `BUILD_ROTATED` cleanly without hanging or returning corrupt rows.
   Verify full dependency-ordered suite passes (`go test -race`, `make test`, `node --test`, `make wasm`, `make server && make sample-db`, `node web/e2e.test.mjs`). Commit & push.
 - **Step 6.2:** Create `scripts/bench_geometry.mjs` comparing `page_size` `4096` vs `8192` vs `65536` @ `blockShift=16`; lock winning default in `Makefile` and record measured numbers in `PLAN.md`. Commit & push.
+
+---
+
+## 5. Benchmark Results & Locked Geometry Default (Step 6.2)
+
+Measured via `node scripts/bench_geometry.mjs` (**5 alternating cold trials per cell**, `blockShift=16` / `64 KiB` blocks, `l2OpfsHits=0` verified on every run, headless Chromium against local `bin/streamdb-server`, `load avg 6.33` on `12` cores, zero errors):
+
+| Workload | Page Size | DB Bytes | Median Xfer (Bytes / %) | Pack Reqs | L1 Misses | Stall ms (med [min..max]) | Query ms (med [min..max]) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `point_lookup` | 4096 | 14,630,912 | 786,432 (5.38%) | 3 | 2 | 13.91 [10.09..20.68] | 35.9 [25.0..76.6] |
+| `point_lookup` | **8192** | **14,458,880** | **851,968 (5.89%)** | **4** | **2** | **12.80 [11.81..16.82]** | **33.1 [30.3..40.5]** |
+| `point_lookup` | 65536 | 15,335,424 | 1,507,328 (9.83%) | 6 | 3 | 20.25 [14.64..21.57] | 40.2 [37.2..55.3] |
+| `range_join` | 4096 | 14,630,912 | 3,670,016 (25.08%) | 17 | 10 | 75.76 [42.26..101.85] | 133.2 [81.8..193.4] |
+| `range_join` | **8192** | **14,458,880** | **3,735,552 (25.84%)** | **19** | **12** | **64.11 [53.85..85.80]** | **114.6 [100.4..127.9]** |
+| `range_join` | 65536 | 15,335,424 | 4,456,448 (29.06%) | 19 | 11 | 51.81 [47.96..67.62] | 89.7 [85.4..123.1] |
+| `fts5_match` | 4096 | 14,630,912 | 1,572,864 (10.75%) | 7 | 4 | 21.61 [18.69..33.65] | 69.4 [57.1..113.9] |
+| `fts5_match` | **8192** | **14,458,880** | **1,572,864 (10.88%)** | **8** | **4** | **21.00 [17.36..26.61]** | **51.8 [47.5..70.4]** |
+| `fts5_match` | 65536 | 15,335,424 | 2,293,760 (14.96%) | 10 | 6 | 37.67 [28.69..40.68] | 99.8 [53.3..106.2] |
+
+- **Locked default:** `PAGE_SIZE ?= 8192` in `Makefile`.
+- **Rationale & limiter:** `65536` inflates DB size (`15.34 MB`), pushes cold point lookup to `9.83%` (borderline against `< 10%`), and regresses FTS5 transfer (`14.96%`) and latency (`99.8 ms`). Between `4096` and `8192`, `8192` produces the smallest packed DB (`14.46 MB`), equal FTS5 bytes (`1.57 MB`) with consistently faster median FTS5 query latency (`51.8 ms [47.5..70.4]` vs `69.4 ms [57.1..113.9]`, bound by B-tree/FTS `xRead` round-trips inside WASM), and `5.89%` point-lookup transfer. *(Note: On localhost RTT `< 0.2 ms`, HTTP round-trips are near-free; over high-RTT WAN links, `4096` saves 1–2 prefetch requests if ultra-cold point-lookup RTT dominates.)*

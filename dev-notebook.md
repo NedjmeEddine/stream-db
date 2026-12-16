@@ -11,7 +11,7 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 - **SQLite compile flags:** `-O2 -pthread -DSQLITE_THREADSAFE=0 -DSQLITE_OS_OTHER=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_MAX_MMAP_SIZE=0 -DSQLITE_ENABLE_FTS5 -DSQLITE_OMIT_LOAD_EXTENSION=1`. Strict single-thread confinement in Worker A.
 - **Static-CDN-first flat layout:** **Packs** live flat alongside `manifest.bin` (`<baseUrl>/manifest.bin`, `<baseUrl>/pak_<etag>_<idx>.bin`). VFSI TOC packaging only (`markov-pack -in-dir -block-shift 16`); canonical archive filename is `db.sqlite` (overridable via `dbPath`).
 - **Binary query/bind protocol (ADR 0002):** `STREAMDB_RES_V1` little-endian buffer for single-statement `db.query(sql, params?)` with positional `?` bindings (`NULL`, `INT64`, `FLOAT64`, `TEXT`, `BLOB`). Default `maxResultBytes = 0` (unlimited) with clean `SQLITE_NOMEM` recovery. Unsafe `INT64` decodes to `BigInt`; `BLOB` copies to transferable `Uint8Array`.
-- **Prefetch & geometry (ADR 0003):** Cold-start **Manifests** + passive best-effort telemetry in v1. **Never call `vfs_fs_hint_cold`** on SQLite **Pages**. Start with `8192`-byte **Pages** @ `64 KiB` **Blocks**; lock final default empirically in M6 (`4096` vs `8192` vs `65536`).
+- **Prefetch & geometry (ADR 0003):** Cold-start **Manifests** + passive best-effort telemetry in v1. **Never call `vfs_fs_hint_cold`** on SQLite **Pages**. Step 6.2 benchmark (`4096` vs `8192` vs `65536` @ `64 KiB` **Blocks**) locked **`PAGE_SIZE ?= 8192`** (`14.46 MB` packed DB, `5.89%` cold point-lookup transfer, fastest FTS5 `51.8 ms` median).
 - **Worker & OPFS isolation (ADR 0004):** Dedicated Worker A + Worker B per open **Database**. Per-`dbId` OPFS (`cache_${dbId}.opfs`) with **Stream-Only Mode** fallback on `NoModificationAllowedError`. `db.close()` immediately rejects queued queries (`DatabaseClosedError`) and terminates both workers after `<= 1000 ms` cleanup. **Build Rotation** fails fast (`BuildRotatedError`, `code: 'BUILD_ROTATED'`).
 - **Cross-origin & SAB boundary:** Every HTML/worker/WASM response carries `COOP: same-origin` + `COEP: require-corp`. Main thread never touches `SharedArrayBuffer`, `wasmMemory.buffer`, or `Atomics.wait()`. Never replace `web/` symlinks with copies.
 
@@ -80,6 +80,6 @@ Living engineering log of settled decisions, `ponytail-review` / audit findings,
 - [x] `db.close()`: reject queued queries immediately with `DatabaseClosedError` (`DB_CLOSED`), cap telemetry flush + OPFS close wait at `<= 1000 ms`, then unconditionally `terminate()` both workers.
 
 ### Milestones 5–6 — Sample DB, Playground, E2E & Geometry Bake-Off
-- [ ] Keep `web/` symlinks into `externals/vfs-streamer/client/web/` intact and `data/` gitignored.
-- [ ] Install Playwright with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install`; launch Chromium with `--no-sandbox --enable-features=SharedArrayBuffer`.
-- [ ] Verify `< 10%` cold point-lookup bytes via both HUD and Playwright network listener, `0` pack fetches on warm reload and `demo → secondary → demo`, and clean `BuildRotatedError` on simulated `404` pack.
+- [x] Keep `web/` symlinks into `externals/vfs-streamer/client/web/` intact and `data/` gitignored.
+- [x] Install Playwright with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install`; launch Chromium with `--no-sandbox --enable-features=SharedArrayBuffer`.
+- [x] Verify `< 10%` cold point-lookup bytes via both HUD and Playwright network listener, `0` pack fetches on warm reload and `demo → secondary → demo`, and clean `BuildRotatedError` on simulated `404` pack.
